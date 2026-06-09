@@ -1,0 +1,36 @@
+[case]
+name = "cavity"
+dimension = 2
+mesh_file = "cavity.msh"
+
+[solver]
+type = "pressure-based"
+scheme = "SIMPLE"
+space_discretization = "second_order_upwind"
+time_discretization = "steady"
+max_iterations = 1000
+convergence_criteria = 1e-6
+
+[material]
+type = "air"
+temperature = 300.0
+pressure = 101325.0
+
+[[boundary]]
+name = "moving_wall"
+type = "velocity-inlet"
+velocity = [1.0, 0.0, 0.0]
+
+[[boundary]]
+name = "fixed_walls"
+type = "wall"
+
+[[boundary]]
+name = "outlet"
+type = "pressure-outlet"
+pressure = 0.0
+
+[output]
+format = "vtk"
+interval = 100
+monitor_points = [[0.5, 0.5, 0.0]]
