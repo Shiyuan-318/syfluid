@@ -39,10 +39,11 @@
 //! Author: Shiyuan
 
 use crate::mesh::Mesh;
-use crate::discretization::{LinearSystem, ScalarField, VectorField};
+use crate::discretization::{LinearSystem, ScalarField, VectorField, green_gauss_gradient};
 use crate::material::Fluid;
 use super::TurbulenceModel;
 use super::velocity_magnitude;
+use super::{compute_density_mass_flux, compute_strain_rate_field, harmonic_mean, build_boundary_index_map, add_convection_diffusion_face, add_boundary_convection, compute_diffusion_coeff};
 
 /// Spalart-Allmaras one-equation turbulence model.
 ///
@@ -133,6 +134,57 @@ impl SpalartAllmarasModel {
         chi_cubed / (chi_cubed + c_v1_cubed)
     }
 
+    /// Compute the damping function f_v2.
+    ///
+    /// f_v2 = 1 - χ / (1 + χ · f_v1)
+    fn f_v2(&self, cell_index: usize, nu: f64) -> f64 {
+        if nu <= 0.0 {
+            return 0.0;
+        }
+        let chi = self.nu_tilde.values[cell_index] / nu;
+        let fv1 = self.f_v1(cell_index, nu);
+        1.0 - chi / (1.0 + chi * fv1)
+    }
+
+    /// Compute the modified vorticity S̃.
+    ///
+    /// S̃ = S + (ν̃ / (κ² d²)) · f_v2
+    ///
+    /// where S is the strain rate magnitude.
+    fn s_tilde(&self, cell_index: usize, strain_rate: f64, nu: f64) -> f64 {
+        let d = self.wall_distance[cell_index];
+        if d < 1e-15 {
+            return strain_rate;
+        }
+        let nu_t = self.nu_tilde.values[cell_index];
+        let fv2 = self.f_v2(cell_index, nu);
+        strain_rate + nu_t * fv2 / (self.kappa * self.kappa * d * d)
+    }
+
+    /// Compute the function f_w.
+    ///
+    /// f_w = g · ((1 + C_w3⁶) / (g⁶ + C_w3⁶))^(1/6)
+    ///
+    /// where g = r + C_w2 · (r⁵ - r) and r = ν̃ / (S̃ · κ² · d²)
+    fn f_w(&self, cell_index: usize, strain_rate: f64, nu: f64) -> f64 {
+        let d = self.wall_distance[cell_index];
+        if d < 1e-15 {
+            return 0.0;
+        }
+        let s_t = self.s_tilde(cell_index, strain_rate, nu);
+        let nu_t = self.nu_tilde.values[cell_index];
+        let r = if s_t * self.kappa * self.kappa * d * d > 1e-20 {
+            nu_t / (s_t * self.kappa * self.kappa * d * d)
+        } else {
+            0.0
+        };
+        let r = r.max(0.0); // r must be non-negative
+        let g = r + self.c_w2 * (r.powi(5) - r);
+        let g6 = g.powi(6);
+        let cw3_6 = self.c_w3.powi(6);
+        g * ((1.0 + cw3_6) / (g6 + cw3_6)).powf(1.0 / 6.0)
+    }
+
     /// Compute the turbulent eddy viscosity μ_t at a cell.
     ///
     /// μ_t = ρ · ν̃ · f_v1
@@ -193,20 +245,90 @@ impl TurbulenceModel for SpalartAllmarasModel {
     fn assemble_equations(
         &self,
         mesh: &Mesh,
-        _velocity: &VectorField,
-        _fluid: &Fluid,
+        velocity: &VectorField,
+        fluid: &Fluid,
     ) -> Vec<LinearSystem> {
-        // Phase 1 stub: return an identity system (no change to current field).
-        // A full implementation would discretize convection, diffusion,
-        // production, and destruction terms.
         let n = mesh.num_cells();
-        let mut system = LinearSystem::new(n);
-        for i in 0..n {
-            system.matrix.add_entry(i, i, 1.0);
-            system.rhs[i] = self.nu_tilde.values[i];
+        let rho = fluid.density;
+        let mu = fluid.dynamic_viscosity;
+        let nu = fluid.kinematic_viscosity();
+
+        // Compute strain rate magnitude at each cell
+        let strain_rate = compute_strain_rate_field(velocity, mesh);
+
+        // Compute face mass fluxes with density
+        let mass_flux = compute_density_mass_flux(mesh, velocity, rho);
+
+        // Build boundary index map
+        let bnd_map = build_boundary_index_map(mesh);
+
+        // Compute gradient of nu_tilde for cross-diffusion term
+        let grad_nu_tilde = green_gauss_gradient(&self.nu_tilde, mesh);
+
+        // Initialize linear system for nu_tilde
+        let mut sys = LinearSystem::new(n);
+
+        // Process all faces: convection + diffusion
+        for face in &mesh.faces {
+            let f = mass_flux[face.index];
+
+            if face.is_internal() {
+                let owner = face.owner;
+                let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                // Effective diffusivity: (μ + ρν̃) / σ
+                let gamma_o = (mu + rho * self.nu_tilde.values[owner]) / self.sigma;
+                let gamma_n = (mu + rho * self.nu_tilde.values[neighbor]) / self.sigma;
+                let gamma_f = harmonic_mean(gamma_o, gamma_n);
+
+                let d_coeff = compute_diffusion_coeff(mesh, owner, neighbor, gamma_f);
+
+                add_convection_diffusion_face(&mut sys, owner, neighbor, f, d_coeff);
+            } else {
+                let owner = face.owner;
+                let bidx = bnd_map[face.index];
+                add_boundary_convection(&mut sys, owner, f, self.nu_tilde.boundary_values[bidx]);
+            }
         }
-        system.finalize();
-        vec![system]
+
+        // Add source terms for each cell
+        for i in 0..n {
+            let vol = mesh.cells[i].volume;
+            let nu_t = self.nu_tilde.values[i];
+            let d = self.wall_distance[i];
+            let s = strain_rate[i];
+
+            // Compute modified vorticity and f_w
+            let s_t = self.s_tilde(i, s, nu);
+            let fw = self.f_w(i, s, nu);
+
+            // Production: P = C_b1 * S̃ * ρ * ν̃ (treat explicitly)
+            let production = self.c_b1 * s_t * rho * nu_t;
+
+            // Destruction: D = C_w1 * f_w * ρ * (ν̃/d)² (treat implicitly)
+            // Linearize: D ≈ C_w1 * f_w * ρ * ν̃_old / d² * ν̃
+            // S_P = -C_w1 * f_w * ρ * ν̃_old / d²
+            let sp_destruction = if d > 1e-15 {
+                -self.c_w1 * fw * rho * nu_t / (d * d)
+            } else {
+                0.0
+            };
+
+            // Cross-diffusion: (1/σ) * C_b2 * ρ * |∇ν̃|² (treat explicitly)
+            let g = &grad_nu_tilde[i];
+            let grad_nu_tilde_sq = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+            let cross_diff = (1.0 / self.sigma) * self.c_b2 * rho * grad_nu_tilde_sq;
+
+            // Add source contributions
+            // A[P,P] -= S_P * V_P (destruction implicit)
+            // rhs[P] += (production + cross_diff) * V_P
+            sys.matrix.add_entry(i, i, -sp_destruction * vol);
+            sys.rhs[i] += (production + cross_diff) * vol;
+        }
+
+        sys.finalize();
+
+        vec![sys]
     }
 
     fn update_fields(&mut self, solutions: &[Vec<f64>]) {

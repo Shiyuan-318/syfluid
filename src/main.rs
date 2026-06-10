@@ -46,6 +46,13 @@ fn main() {
             println!("SyFluid v{}", VERSION);
             process::exit(0);
         }
+        2 if args[1] == "--gui" => {
+            if let Err(e) = syfluid::gui::run_gui() {
+                error!("GUI error: {}", e);
+                process::exit(1);
+            }
+            return;
+        }
         2 => {
             let config_path = &args[1];
             if let Err(e) = run_simulation(config_path) {
@@ -65,6 +72,7 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("    syfluid <config.toml>    Run a CFD simulation from TOML config");
+    println!("    syfluid --gui            Launch the graphical user interface");
     println!("    syfluid --help           Show this help message");
     println!("    syfluid --version        Show version information");
     println!();

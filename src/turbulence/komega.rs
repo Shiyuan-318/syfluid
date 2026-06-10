@@ -41,10 +41,11 @@
 //! Author: Shiyuan
 
 use crate::mesh::Mesh;
-use crate::discretization::{LinearSystem, ScalarField, VectorField};
+use crate::discretization::{LinearSystem, ScalarField, VectorField, green_gauss_gradient};
 use crate::material::Fluid;
 use super::TurbulenceModel;
 use super::velocity_magnitude;
+use super::{compute_density_mass_flux, compute_strain_rate_field, harmonic_mean, build_boundary_index_map, add_convection_diffusion_face, add_boundary_convection, compute_diffusion_coeff};
 
 #[cfg(test)]
 use crate::mesh::Cell;
@@ -136,8 +137,7 @@ impl KOmegaSST {
     ///
     /// F₁ → 1 near walls (k-ω region)
     /// F₁ → 0 away from walls (k-ε region)
-    #[allow(dead_code)]
-    fn blending_f1(&self, cell_index: usize, nu: f64) -> f64 {
+    fn blending_f1(&self, cell_index: usize, nu: f64, _mesh: &Mesh) -> f64 {
         let k = self.k.values[cell_index];
         let omega = self.omega.values[cell_index];
         let y = self.wall_distance[cell_index];
@@ -146,9 +146,13 @@ impl KOmegaSST {
             return 1.0;
         }
 
+        // Compute a preliminary F1 using a simplified CD_kω for the blending itself
+        // to avoid circular dependency (cross_diffusion needs F1)
         let arg1a = (k.sqrt() / (self.beta_star * omega * y)).max(0.0);
         let arg1b = 500.0 * nu / (y * y * omega);
-        let arg1c = 4.0 * self.sigma_omega2 * k / (self.cross_diffusion(cell_index) * y * y + 1e-20);
+        // Use a simplified CD_kω estimate for the blending function
+        let cd_estimate = 2.0 * self.sigma_omega2 * k / (y * y * omega + 1e-20);
+        let arg1c = 4.0 * self.sigma_omega2 * k / (cd_estimate * y * y + 1e-20);
 
         let arg1 = arg1a.min(arg1b).max(arg1c);
         arg1.powi(4).tanh()
@@ -177,11 +181,22 @@ impl KOmegaSST {
     ///
     /// CD_kω = max(2σω₂(1 - F₁)(∂k/∂xⱼ)(∂ω/∂xⱼ) / ω, 10⁻²⁰)
     ///
-    /// For Phase 1, returns a small positive value as a placeholder.
-    #[allow(dead_code)]
-    fn cross_diffusion(&self, _cell_index: usize) -> f64 {
-        // TODO: Compute actual gradient-based cross-diffusion term
-        1e-20
+    /// Requires the gradients of k and ω, computed via Green-Gauss.
+    fn cross_diffusion(&self, cell_index: usize, mesh: &Mesh, f1: f64) -> f64 {
+        let omega = self.omega.values[cell_index];
+        if omega < 1e-20 {
+            return 1e-20;
+        }
+
+        let grad_k = green_gauss_gradient(&self.k, mesh);
+        let grad_omega = green_gauss_gradient(&self.omega, mesh);
+
+        let gk = &grad_k[cell_index];
+        let go = &grad_omega[cell_index];
+
+        let dot_product = gk[0] * go[0] + gk[1] * go[1] + gk[2] * go[2];
+        let cd = 2.0 * self.sigma_omega2 * (1.0 - f1) * dot_product / omega;
+        cd.max(1e-20)
     }
 
     /// Compute the eddy viscosity μ_t at a cell.
@@ -264,27 +279,118 @@ impl TurbulenceModel for KOmegaSST {
     fn assemble_equations(
         &self,
         mesh: &Mesh,
-        _velocity: &VectorField,
-        _fluid: &Fluid,
+        velocity: &VectorField,
+        fluid: &Fluid,
     ) -> Vec<LinearSystem> {
-        // Phase 1 stub: return identity systems preserving current field values.
         let n = mesh.num_cells();
+        let rho = fluid.density;
+        let mu = fluid.dynamic_viscosity;
+        let nu = fluid.kinematic_viscosity();
 
-        let mut k_system = LinearSystem::new(n);
+        // Compute strain rate magnitude at each cell
+        let strain_rate = compute_strain_rate_field(velocity, mesh);
+
+        // Compute blending functions and eddy viscosity at each cell
+        let mut f1 = vec![0.0; n];
+        let mut mu_t = vec![0.0; n];
         for i in 0..n {
-            k_system.matrix.add_entry(i, i, 1.0);
-            k_system.rhs[i] = self.k.values[i];
+            f1[i] = self.blending_f1(i, nu, mesh);
+            mu_t[i] = self.eddy_viscosity(i, rho, nu, strain_rate[i]);
         }
-        k_system.finalize();
 
-        let mut omega_system = LinearSystem::new(n);
+        // Compute blended constants at each cell
+        // φ = F₁ φ₁ + (1 - F₁) φ₂
+        let sigma_k: Vec<f64> = (0..n)
+            .map(|i| f1[i] * self.sigma_k1 + (1.0 - f1[i]) * self.sigma_k2)
+            .collect();
+        let sigma_omega: Vec<f64> = (0..n)
+            .map(|i| f1[i] * self.sigma_omega1 + (1.0 - f1[i]) * self.sigma_omega2)
+            .collect();
+        let alpha: Vec<f64> = (0..n)
+            .map(|i| f1[i] * self.alpha_1 + (1.0 - f1[i]) * self.alpha_2)
+            .collect();
+        let beta: Vec<f64> = (0..n)
+            .map(|i| f1[i] * self.beta_1 + (1.0 - f1[i]) * self.beta_2)
+            .collect();
+
+        // Compute face mass fluxes with density
+        let mass_flux = compute_density_mass_flux(mesh, velocity, rho);
+
+        // Build boundary index map
+        let bnd_map = build_boundary_index_map(mesh);
+
+        // Initialize linear systems for k and omega
+        let mut k_sys = LinearSystem::new(n);
+        let mut omega_sys = LinearSystem::new(n);
+
+        // Process all faces: convection + diffusion
+        for face in &mesh.faces {
+            let f = mass_flux[face.index];
+
+            if face.is_internal() {
+                let owner = face.owner;
+                let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                // Effective diffusivities at face (harmonic mean of blended values)
+                let gamma_k_f = harmonic_mean(
+                    mu + mu_t[owner] / sigma_k[owner],
+                    mu + mu_t[neighbor] / sigma_k[neighbor],
+                );
+                let gamma_omega_f = harmonic_mean(
+                    mu + mu_t[owner] / sigma_omega[owner],
+                    mu + mu_t[neighbor] / sigma_omega[neighbor],
+                );
+
+                let d_k = compute_diffusion_coeff(mesh, owner, neighbor, gamma_k_f);
+                let d_omega = compute_diffusion_coeff(mesh, owner, neighbor, gamma_omega_f);
+
+                add_convection_diffusion_face(&mut k_sys, owner, neighbor, f, d_k);
+                add_convection_diffusion_face(&mut omega_sys, owner, neighbor, f, d_omega);
+            } else {
+                let owner = face.owner;
+                let bidx = bnd_map[face.index];
+                add_boundary_convection(&mut k_sys, owner, f, self.k.boundary_values[bidx]);
+                add_boundary_convection(&mut omega_sys, owner, f, self.omega.boundary_values[bidx]);
+            }
+        }
+
+        // Add source terms for each cell
         for i in 0..n {
-            omega_system.matrix.add_entry(i, i, 1.0);
-            omega_system.rhs[i] = self.omega.values[i];
-        }
-        omega_system.finalize();
+            let vol = mesh.cells[i].volume;
+            let k = self.k.values[i].max(1e-10);
+            let omega = self.omega.values[i].max(1e-10);
+            let s = strain_rate[i];
 
-        vec![k_system, omega_system]
+            // Production P_k = mu_t * S^2 (limited)
+            let pk = mu_t[i] * s * s;
+            let pk_limited = pk.min(10.0 * rho * self.beta_star * k * omega);
+
+            // k equation source:
+            //   S_U = P_k (production, explicit)
+            //   S_P = -β* ρ ω (destruction, implicit)
+            let sp_k = -rho * self.beta_star * omega;
+            k_sys.matrix.add_entry(i, i, -sp_k * vol);
+            k_sys.rhs[i] += pk_limited * vol;
+
+            // omega equation source:
+            //   Production: α ρ S² (explicit)
+            //   Destruction: -β ρ ω² (implicit: S_P = -β ρ ω)
+            //   Cross-diffusion: (1 - F₁) · 2 σ_ω₂ ρ (∇k · ∇ω) / ω (explicit)
+            let sp_omega = -rho * beta[i] * omega;
+            let su_omega_prod = alpha[i] * rho * s * s;
+
+            // Cross-diffusion term
+            let cd = self.cross_diffusion(i, mesh, f1[i]);
+            let su_omega_cd = (1.0 - f1[i]) * cd;
+
+            omega_sys.matrix.add_entry(i, i, -sp_omega * vol);
+            omega_sys.rhs[i] += (su_omega_prod + su_omega_cd) * vol;
+        }
+
+        k_sys.finalize();
+        omega_sys.finalize();
+
+        vec![k_sys, omega_sys]
     }
 
     fn update_fields(&mut self, solutions: &[Vec<f64>]) {

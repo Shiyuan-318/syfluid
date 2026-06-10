@@ -56,7 +56,7 @@ pub enum ConfigError {
 /// Top-level configuration structure representing an entire CFD case.
 ///
 /// Deserialized from a TOML file that defines the simulation setup.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct CaseConfig {
     /// General case information (name, dimension, mesh file).
     pub case: CaseInfo,
@@ -77,7 +77,7 @@ pub struct CaseConfig {
 }
 
 /// General case metadata.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct CaseInfo {
     /// Descriptive name of the simulation case.
     pub name: String,
@@ -88,7 +88,7 @@ pub struct CaseInfo {
 }
 
 /// Solver algorithm and discretization parameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct SolverConfig {
     /// Solver algorithm type (e.g. `"simple"`, `"piso"`, `"coupled"`).
     #[serde(rename = "type")]
@@ -106,7 +106,7 @@ pub struct SolverConfig {
 }
 
 /// Material (fluid) property specification.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct MaterialConfig {
     /// Material model type (e.g. `"constant"`, `"ideal-gas"`, `"polynomial"`).
     #[serde(rename = "type")]
@@ -118,7 +118,7 @@ pub struct MaterialConfig {
 }
 
 /// Turbulence model configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct TurbulenceConfig {
     /// Turbulence model name (e.g. `"k-epsilon"`, `"k-omega-sst"`, `"spalart-allmaras"`).
     pub model: String,
@@ -129,7 +129,7 @@ pub struct TurbulenceConfig {
 }
 
 /// Boundary condition definition for a named patch.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct BoundaryConfig {
     /// Name of the boundary patch (must match mesh patch names).
     pub name: String,
@@ -149,7 +149,7 @@ pub struct BoundaryConfig {
 }
 
 /// Output format and frequency configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct OutputConfig {
     /// Output file format (e.g. `"vtu"`, `"vtk"`, `"ensight"`).
     pub format: String,

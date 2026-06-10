@@ -31,6 +31,7 @@
 pub mod boundary;
 pub mod discretization;
 pub mod geometry;
+pub mod gui;
 pub mod io;
 pub mod material;
 pub mod mesh;

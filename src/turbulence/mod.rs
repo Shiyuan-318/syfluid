@@ -32,7 +32,7 @@ pub mod komega;
 pub mod les;
 
 use crate::mesh::Mesh;
-use crate::discretization::{LinearSystem, VectorField};
+use crate::discretization::{LinearSystem, VectorField, green_gauss_gradient_vector, compute_face_mass_flux};
 use crate::material::Fluid;
 
 /// Turbulence model trait — all models implement this interface.
@@ -156,6 +156,123 @@ fn velocity_magnitude(velocity: &VectorField, cell_index: usize) -> f64 {
     let vy = velocity.y.values[cell_index];
     let vz = velocity.z.values[cell_index];
     (vx * vx + vy * vy + vz * vz).sqrt()
+}
+
+/// Compute the strain rate magnitude |S| from the velocity gradient tensor.
+///
+/// |S| = sqrt(2 * S_ij * S_ij), where S_ij = 0.5 * (∂u_i/∂x_j + ∂u_j/∂x_i)
+fn strain_rate_magnitude(vel_grad: &[[f64; 3]; 3]) -> f64 {
+    let s11 = vel_grad[0][0];
+    let s22 = vel_grad[1][1];
+    let s33 = vel_grad[2][2];
+    let s12 = 0.5 * (vel_grad[0][1] + vel_grad[1][0]);
+    let s13 = 0.5 * (vel_grad[0][2] + vel_grad[2][0]);
+    let s23 = 0.5 * (vel_grad[1][2] + vel_grad[2][1]);
+    (2.0 * (s11 * s11 + s22 * s22 + s33 * s33 + 2.0 * (s12 * s12 + s13 * s13 + s23 * s23))).sqrt()
+}
+
+/// Compute the strain rate magnitude field from velocity using Green-Gauss gradient.
+fn compute_strain_rate_field(velocity: &VectorField, mesh: &Mesh) -> Vec<f64> {
+    let vel_grad = green_gauss_gradient_vector(velocity, mesh);
+    let n = mesh.num_cells();
+    let mut strain = vec![0.0; n];
+    for i in 0..n {
+        strain[i] = strain_rate_magnitude(&vel_grad[i]);
+    }
+    strain
+}
+
+/// Compute face mass fluxes including density: F_f = ρ * U_f · S_f
+fn compute_density_mass_flux(mesh: &Mesh, velocity: &VectorField, density: f64) -> Vec<f64> {
+    let base_flux = compute_face_mass_flux(velocity, mesh);
+    base_flux.iter().map(|&f| density * f).collect()
+}
+
+/// Compute the harmonic mean of two positive values.
+fn harmonic_mean(a: f64, b: f64) -> f64 {
+    if a + b < 1e-30 { 0.0 } else { 2.0 * a * b / (a + b) }
+}
+
+/// Build a mapping from face index to boundary value index.
+fn build_boundary_index_map(mesh: &Mesh) -> Vec<usize> {
+    let n_faces = mesh.num_faces();
+    let mut mapping = vec![0usize; n_faces];
+    let mut bidx = 0;
+    for face in &mesh.faces {
+        if face.is_boundary() {
+            mapping[face.index] = bidx;
+            bidx += 1;
+        }
+    }
+    mapping
+}
+
+/// Add convection + diffusion contributions for an internal face to a linear system.
+///
+/// Uses upwind convection and central-difference (orthogonal) diffusion.
+/// The equation form is: A * φ = rhs, where the net flux leaving each cell
+/// through face f is accumulated into the matrix.
+fn add_convection_diffusion_face(
+    system: &mut LinearSystem,
+    owner: usize,
+    neighbor: usize,
+    mass_flux: f64,
+    diff_coeff: f64,
+) {
+    if mass_flux >= 0.0 {
+        system.matrix.add_entry(owner, owner, mass_flux + diff_coeff);
+        system.matrix.add_entry(owner, neighbor, -diff_coeff);
+        system.matrix.add_entry(neighbor, owner, -(mass_flux + diff_coeff));
+        system.matrix.add_entry(neighbor, neighbor, diff_coeff);
+    } else {
+        system.matrix.add_entry(owner, owner, diff_coeff);
+        system.matrix.add_entry(owner, neighbor, mass_flux - diff_coeff);
+        system.matrix.add_entry(neighbor, owner, -diff_coeff);
+        system.matrix.add_entry(neighbor, neighbor, diff_coeff - mass_flux);
+    }
+}
+
+/// Add boundary face convection contribution (zero gradient BC for diffusion).
+fn add_boundary_convection(
+    system: &mut LinearSystem,
+    owner: usize,
+    mass_flux: f64,
+    boundary_value: f64,
+) {
+    if mass_flux >= 0.0 {
+        system.matrix.add_entry(owner, owner, mass_flux);
+    } else {
+        // Inflow: use boundary value, contributes to RHS
+        system.rhs[owner] -= mass_flux * boundary_value;
+    }
+}
+
+/// Compute the orthogonal diffusion coefficient for an internal face.
+fn compute_diffusion_coeff(
+    mesh: &Mesh,
+    owner: usize,
+    neighbor: usize,
+    gamma_eff: f64,
+) -> f64 {
+    let co = mesh.cells[owner].center;
+    let cn = mesh.cells[neighbor].center;
+    let d_on = [cn[0] - co[0], cn[1] - co[1], cn[2] - co[2]];
+    let d_on_mag = (d_on[0] * d_on[0] + d_on[1] * d_on[1] + d_on[2] * d_on[2]).sqrt();
+    if d_on_mag < 1e-30 { return 0.0; }
+
+    // Find the face between owner and neighbor to get area vector
+    let mut sf = [0.0f64; 3];
+    for &fi in &mesh.cells[owner].face_indices {
+        let face = &mesh.faces[fi];
+        if face.neighbor == Some(neighbor) || face.owner == neighbor {
+            sf = face.area_vector;
+            break;
+        }
+    }
+
+    let e_on = [d_on[0] / d_on_mag, d_on[1] / d_on_mag, d_on[2] / d_on_mag];
+    let sf_orth = sf[0] * e_on[0] + sf[1] * e_on[1] + sf[2] * e_on[2];
+    (gamma_eff * sf_orth / d_on_mag).max(0.0)
 }
 
 /// Laminar (no turbulence) model.

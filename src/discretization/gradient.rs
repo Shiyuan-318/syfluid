@@ -23,6 +23,7 @@
 
 use crate::mesh::Mesh;
 use crate::discretization::fvm::{ScalarField, VectorField};
+use rayon::prelude::*;
 
 /// Compute the Green-Gauss gradient of a scalar field.
 ///
@@ -93,6 +94,117 @@ pub fn green_gauss_gradient(field: &ScalarField, mesh: &Mesh) -> Vec<[f64; 3]> {
             grad[i][2] /= cell.volume;
         }
     }
+
+    grad
+}
+
+/// Compute the Green-Gauss gradient of a scalar field using Rayon parallelization.
+///
+/// This is the parallel version of [`green_gauss_gradient`]. It computes the
+/// same gradient but distributes the cell-level work across multiple threads
+/// using Rayon's `par_iter`.
+///
+/// # Algorithm
+///
+/// The parallelization strategy is:
+/// 1. Pre-compute per-face contributions (face-interpolated value × area vector)
+///    sequentially, since faces may share cells and the contribution pattern
+///    is not easily decomposable.
+/// 2. Accumulate face contributions to each cell in parallel by partitioning
+///    faces across threads with thread-local gradient buffers.
+/// 3. Divide by cell volume in parallel.
+///
+/// # Face Interpolation
+///
+/// - **Internal faces**: arithmetic average of owner and neighbor values.
+/// - **Boundary faces**: the corresponding entry from `field.boundary_values`.
+///
+/// # Arguments
+///
+/// * `field` — the scalar field to differentiate
+/// * `mesh`  — the computational mesh
+///
+/// # Panics
+///
+/// Panics if `field.values.len() != mesh.num_cells()`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_green_gauss_gradient(field: &ScalarField, mesh: &Mesh) -> Vec<[f64; 3]> {
+    let n_cells = mesh.num_cells();
+    assert_eq!(
+        field.values.len(),
+        n_cells,
+        "scalar field length does not match mesh cell count"
+    );
+
+    let boundary_indices = build_boundary_index_map(mesh);
+
+    // Pre-compute face contributions: (owner, neighbor_option, phi_f * sf)
+    let face_contributions: Vec<(usize, Option<usize>, [f64; 3])> = mesh
+        .faces
+        .iter()
+        .map(|face| {
+            let sf = face.area_vector;
+            let phi_f = if face.is_internal() {
+                let owner_val = field.values[face.owner];
+                let neighbor_idx = face.neighbor.expect("internal face must have neighbor");
+                let neighbor_val = field.values[neighbor_idx];
+                0.5 * (owner_val + neighbor_val)
+            } else {
+                let bidx = boundary_indices[face.index];
+                field.boundary_values[bidx]
+            };
+
+            let contrib = [phi_f * sf[0], phi_f * sf[1], phi_f * sf[2]];
+            (face.owner, face.neighbor, contrib)
+        })
+        .collect();
+
+    // Parallel accumulation using thread-local gradient buffers.
+    // Each thread collects its own partial gradient, then we reduce.
+    let thread_grads: Vec<Vec<[f64; 3]>> = face_contributions
+        .par_iter()
+        .fold(
+            || vec![[0.0f64; 3]; n_cells],
+            |mut local_grad, (owner, neighbor, contrib)| {
+                // Add contribution to owner cell: +φ_f * S_f
+                local_grad[*owner][0] += contrib[0];
+                local_grad[*owner][1] += contrib[1];
+                local_grad[*owner][2] += contrib[2];
+
+                // Subtract contribution from neighbor cell
+                if let Some(nb) = neighbor {
+                    local_grad[*nb][0] -= contrib[0];
+                    local_grad[*nb][1] -= contrib[1];
+                    local_grad[*nb][2] -= contrib[2];
+                }
+                local_grad
+            },
+        )
+        .collect();
+
+    // Merge thread-local gradients
+    let mut grad = vec![[0.0f64; 3]; n_cells];
+    for tg in &thread_grads {
+        for i in 0..n_cells {
+            grad[i][0] += tg[i][0];
+            grad[i][1] += tg[i][1];
+            grad[i][2] += tg[i][2];
+        }
+    }
+
+    // Divide by cell volume in parallel
+    grad.par_iter_mut()
+        .zip(mesh.cells.par_iter())
+        .for_each(|(g, cell)| {
+            if cell.volume.abs() > 1e-30 {
+                g[0] /= cell.volume;
+                g[1] /= cell.volume;
+                g[2] /= cell.volume;
+            }
+        });
 
     grad
 }
@@ -342,6 +454,82 @@ mod tests {
             assert!(grad[i][2][0].abs() < 1e-12);
             assert!(grad[i][2][1].abs() < 1e-12);
             assert!(grad[i][2][2].abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_par_gradient_linear_field() {
+        // Same test as test_gradient_linear_field but using the parallel version
+        let mesh = build_two_cell_mesh();
+        let mut field = ScalarField::zeros("phi", mesh.num_cells(), mesh.num_boundary_faces());
+
+        field.values[0] = 0.25;
+        field.values[1] = 0.75;
+        field.boundary_values[0] = 0.0;
+        field.boundary_values[1] = 1.0;
+
+        let grad = par_green_gauss_gradient(&field, &mesh);
+
+        assert!(
+            (grad[0][0] - 1.0).abs() < 1e-12,
+            "cell 0 grad_x = {}",
+            grad[0][0]
+        );
+        assert!(grad[0][1].abs() < 1e-12);
+        assert!(grad[0][2].abs() < 1e-12);
+
+        assert!(
+            (grad[1][0] - 1.0).abs() < 1e-12,
+            "cell 1 grad_x = {}",
+            grad[1][0]
+        );
+        assert!(grad[1][1].abs() < 1e-12);
+        assert!(grad[1][2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_par_gradient_constant_field() {
+        let mesh = build_two_cell_mesh();
+        let mut field = ScalarField::constant("phi", mesh.num_cells(), mesh.num_boundary_faces(), 5.0);
+        field.boundary_values[0] = 5.0;
+        field.boundary_values[1] = 5.0;
+
+        let grad = par_green_gauss_gradient(&field, &mesh);
+
+        for i in 0..mesh.num_cells() {
+            assert!(
+                grad[i][0].abs() < 1e-12,
+                "cell {i} grad_x should be zero, got {}",
+                grad[i][0]
+            );
+            assert!(grad[i][1].abs() < 1e-12);
+            assert!(grad[i][2].abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_par_gradient_matches_sequential() {
+        // Verify that the parallel version produces the same result as sequential
+        let mesh = build_two_cell_mesh();
+        let mut field = ScalarField::zeros("phi", mesh.num_cells(), mesh.num_boundary_faces());
+
+        field.values[0] = 0.25;
+        field.values[1] = 0.75;
+        field.boundary_values[0] = 0.0;
+        field.boundary_values[1] = 1.0;
+
+        let seq_grad = green_gauss_gradient(&field, &mesh);
+        let par_grad = par_green_gauss_gradient(&field, &mesh);
+
+        for i in 0..mesh.num_cells() {
+            for j in 0..3 {
+                assert!(
+                    (seq_grad[i][j] - par_grad[i][j]).abs() < 1e-14,
+                    "cell {i} component {j}: sequential = {}, parallel = {}",
+                    seq_grad[i][j],
+                    par_grad[i][j]
+                );
+            }
         }
     }
 }

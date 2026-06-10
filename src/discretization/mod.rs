@@ -22,11 +22,11 @@ pub mod flux;
 pub mod fvm;
 pub mod gradient;
 
-pub use convection::{second_order_upwind_convection, upwind_convection};
-pub use diffusion::diffusion_term;
+pub use convection::{par_second_order_upwind_convection, par_upwind_convection, second_order_upwind_convection, upwind_convection};
+pub use diffusion::{diffusion_term, par_diffusion_term};
 pub use flux::{compute_face_mass_flux, rhie_chow_interpolation};
 pub use fvm::{LinearSystem, ScalarField, SparseMatrix, VectorField};
-pub use gradient::{green_gauss_gradient, green_gauss_gradient_vector};
+pub use gradient::{green_gauss_gradient, green_gauss_gradient_vector, par_green_gauss_gradient};
 
 use thiserror::Error;
 

@@ -42,9 +42,15 @@ use crate::discretization::{LinearSystem, ScalarField, VectorField};
 use crate::material::Fluid;
 use super::TurbulenceModel;
 use super::velocity_magnitude;
+use super::{compute_density_mass_flux, compute_strain_rate_field, harmonic_mean, build_boundary_index_map, add_convection_diffusion_face, add_boundary_convection, compute_diffusion_coeff};
 
 #[cfg(test)]
 use crate::mesh::Cell;
+
+/// Square root of 2, used in Realizable k-ε model.
+const fn sqrt2() -> f64 {
+    1.4142135623730951
+}
 
 // ---------------------------------------------------------------------------
 // Standard k-ε model
@@ -171,27 +177,96 @@ impl TurbulenceModel for StandardKEpsilon {
     fn assemble_equations(
         &self,
         mesh: &Mesh,
-        _velocity: &VectorField,
-        _fluid: &Fluid,
+        velocity: &VectorField,
+        fluid: &Fluid,
     ) -> Vec<LinearSystem> {
-        // Phase 1 stub: return identity systems preserving current field values.
         let n = mesh.num_cells();
+        let rho = fluid.density;
+        let mu = fluid.dynamic_viscosity;
 
-        let mut k_system = LinearSystem::new(n);
-        for i in 0..n {
-            k_system.matrix.add_entry(i, i, 1.0);
-            k_system.rhs[i] = self.k.values[i];
+        // Compute strain rate magnitude at each cell
+        let strain_rate = compute_strain_rate_field(velocity, mesh);
+
+        // Compute eddy viscosity at each cell
+        let mu_t: Vec<f64> = (0..n).map(|i| self.eddy_viscosity(i, rho)).collect();
+
+        // Compute face mass fluxes with density
+        let mass_flux = compute_density_mass_flux(mesh, velocity, rho);
+
+        // Build boundary index map
+        let bnd_map = build_boundary_index_map(mesh);
+
+        // Initialize linear systems for k and epsilon
+        let mut k_sys = LinearSystem::new(n);
+        let mut eps_sys = LinearSystem::new(n);
+
+        // Process all faces: convection + diffusion
+        for face in &mesh.faces {
+            let f = mass_flux[face.index];
+
+            if face.is_internal() {
+                let owner = face.owner;
+                let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                // Effective diffusivities at face (harmonic mean)
+                let gamma_k_o = mu + mu_t[owner] / self.sigma_k;
+                let gamma_k_n = mu + mu_t[neighbor] / self.sigma_k;
+                let gamma_k_f = harmonic_mean(gamma_k_o, gamma_k_n);
+
+                let gamma_eps_o = mu + mu_t[owner] / self.sigma_epsilon;
+                let gamma_eps_n = mu + mu_t[neighbor] / self.sigma_epsilon;
+                let gamma_eps_f = harmonic_mean(gamma_eps_o, gamma_eps_n);
+
+                // Diffusion coefficients
+                let d_k = compute_diffusion_coeff(mesh, owner, neighbor, gamma_k_f);
+                let d_eps = compute_diffusion_coeff(mesh, owner, neighbor, gamma_eps_f);
+
+                // Add convection + diffusion contributions
+                add_convection_diffusion_face(&mut k_sys, owner, neighbor, f, d_k);
+                add_convection_diffusion_face(&mut eps_sys, owner, neighbor, f, d_eps);
+            } else {
+                // Boundary face: zero gradient BC (no diffusion), convection only
+                let owner = face.owner;
+                let bidx = bnd_map[face.index];
+
+                add_boundary_convection(&mut k_sys, owner, f, self.k.boundary_values[bidx]);
+                add_boundary_convection(&mut eps_sys, owner, f, self.epsilon.boundary_values[bidx]);
+            }
         }
-        k_system.finalize();
 
-        let mut eps_system = LinearSystem::new(n);
+        // Add source terms for each cell
         for i in 0..n {
-            eps_system.matrix.add_entry(i, i, 1.0);
-            eps_system.rhs[i] = self.epsilon.values[i];
-        }
-        eps_system.finalize();
+            let vol = mesh.cells[i].volume;
+            let k = self.k.values[i].max(1e-10);
+            let eps = self.epsilon.values[i].max(1e-10);
+            let s = strain_rate[i];
 
-        vec![k_system, eps_system]
+            // Production P_k = mu_t * S^2 (limited to prevent unphysical growth)
+            let pk = mu_t[i] * s * s;
+            let pk_limited = pk.min(10.0 * rho * eps);
+
+            // k equation source:
+            //   S_U = P_k (production, explicit)
+            //   S_P = -rho * eps / k (destruction, implicit)
+            //   A[P,P] -= S_P * V_P  =>  adds rho*eps/k * V_P to diagonal
+            //   rhs[P] += S_U * V_P
+            let sp_k = -rho * eps / k;
+            k_sys.matrix.add_entry(i, i, -sp_k * vol);
+            k_sys.rhs[i] += pk_limited * vol;
+
+            // epsilon equation source:
+            //   S_U = C_ε1 * (ε/k) * P_k (production, explicit)
+            //   S_P = -C_ε2 * rho * eps / k (destruction, implicit)
+            let sp_eps = -self.c_epsilon2 * rho * eps / k;
+            let su_eps = self.c_epsilon1 * (eps / k) * pk_limited;
+            eps_sys.matrix.add_entry(i, i, -sp_eps * vol);
+            eps_sys.rhs[i] += su_eps * vol;
+        }
+
+        k_sys.finalize();
+        eps_sys.finalize();
+
+        vec![k_sys, eps_sys]
     }
 
     fn update_fields(&mut self, solutions: &[Vec<f64>]) {
@@ -378,26 +453,85 @@ impl TurbulenceModel for RngKEpsilon {
     fn assemble_equations(
         &self,
         mesh: &Mesh,
-        _velocity: &VectorField,
-        _fluid: &Fluid,
+        velocity: &VectorField,
+        fluid: &Fluid,
     ) -> Vec<LinearSystem> {
         let n = mesh.num_cells();
+        let rho = fluid.density;
+        let mu = fluid.dynamic_viscosity;
 
-        let mut k_system = LinearSystem::new(n);
-        for i in 0..n {
-            k_system.matrix.add_entry(i, i, 1.0);
-            k_system.rhs[i] = self.k.values[i];
+        let strain_rate = compute_strain_rate_field(velocity, mesh);
+        let mu_t: Vec<f64> = (0..n).map(|i| self.eddy_viscosity(i, rho)).collect();
+        let mass_flux = compute_density_mass_flux(mesh, velocity, rho);
+        let bnd_map = build_boundary_index_map(mesh);
+
+        let mut k_sys = LinearSystem::new(n);
+        let mut eps_sys = LinearSystem::new(n);
+
+        for face in &mesh.faces {
+            let f = mass_flux[face.index];
+
+            if face.is_internal() {
+                let owner = face.owner;
+                let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                let gamma_k_f = harmonic_mean(
+                    mu + mu_t[owner] / self.sigma_k,
+                    mu + mu_t[neighbor] / self.sigma_k,
+                );
+                let gamma_eps_f = harmonic_mean(
+                    mu + mu_t[owner] / self.sigma_epsilon,
+                    mu + mu_t[neighbor] / self.sigma_epsilon,
+                );
+
+                let d_k = compute_diffusion_coeff(mesh, owner, neighbor, gamma_k_f);
+                let d_eps = compute_diffusion_coeff(mesh, owner, neighbor, gamma_eps_f);
+
+                add_convection_diffusion_face(&mut k_sys, owner, neighbor, f, d_k);
+                add_convection_diffusion_face(&mut eps_sys, owner, neighbor, f, d_eps);
+            } else {
+                let owner = face.owner;
+                let bidx = bnd_map[face.index];
+                add_boundary_convection(&mut k_sys, owner, f, self.k.boundary_values[bidx]);
+                add_boundary_convection(&mut eps_sys, owner, f, self.epsilon.boundary_values[bidx]);
+            }
         }
-        k_system.finalize();
 
-        let mut eps_system = LinearSystem::new(n);
         for i in 0..n {
-            eps_system.matrix.add_entry(i, i, 1.0);
-            eps_system.rhs[i] = self.epsilon.values[i];
-        }
-        eps_system.finalize();
+            let vol = mesh.cells[i].volume;
+            let k = self.k.values[i].max(1e-10);
+            let eps = self.epsilon.values[i].max(1e-10);
+            let s = strain_rate[i];
 
-        vec![k_system, eps_system]
+            let pk = mu_t[i] * s * s;
+            let pk_limited = pk.min(10.0 * rho * eps);
+
+            // k equation source
+            let sp_k = -rho * eps / k;
+            k_sys.matrix.add_entry(i, i, -sp_k * vol);
+            k_sys.rhs[i] += pk_limited * vol;
+
+            // RNG epsilon equation source with extra R_ε term
+            // η = S * k / ε
+            let eta = if eps > 1e-20 { s * k / eps } else { 0.0 };
+            // R_ε = η * (1 - η/η_0) * ε² / (k * (1 + β*η))
+            let r_eps = if (1.0 + self.beta_rng * eta).abs() > 1e-20 {
+                eta * (1.0 - eta / self.eta_0) * eps * eps
+                    / (k * (1.0 + self.beta_rng * eta))
+            } else {
+                0.0
+            };
+
+            let sp_eps = -self.c_epsilon2 * rho * eps / k;
+            let su_eps = self.c_epsilon1 * (eps / k) * pk_limited - rho * r_eps;
+            eps_sys.matrix.add_entry(i, i, -sp_eps * vol);
+            eps_sys.rhs[i] += su_eps * vol;
+        }
+
+        k_sys.finalize();
+        eps_sys.finalize();
+
+        vec![k_sys, eps_sys]
     }
 
     fn update_fields(&mut self, solutions: &[Vec<f64>]) {
@@ -513,24 +647,25 @@ impl RealizableKEpsilon {
     ///
     /// C_μ = 1 / (A_0 + A_s · k · U* / ε)
     ///
-    /// For Phase 1, we use the standard value as a placeholder.
-    fn c_mu_variable(&self, cell_index: usize) -> f64 {
+    /// where U* = sqrt(2 S_ij S_ij + Ω_ij Ω_ij) and A_s depends on the
+    /// strain rate tensor invariants.
+    fn c_mu_variable(&self, cell_index: usize, strain_rate: f64) -> f64 {
         let k = self.k.values[cell_index];
         let eps = self.epsilon.values[cell_index];
         if eps < 1e-20 || k < 1e-20 {
             return 0.09;
         }
-        // Simplified: use standard C_μ for Phase 1
-        // TODO: Implement full variable C_μ with strain/rotation rate
-        let _ = (k, eps);
-        0.09
+        let _eta = strain_rate * k / eps;
+        let a_s = sqrt2(); // Simplified A_s ≈ √2
+        let u_star = strain_rate; // U* ≈ |S| for incompressible flow
+        1.0 / (self.a_0 + a_s * u_star * k / eps)
     }
 
     /// Compute the eddy viscosity μ_t at a cell.
-    fn eddy_viscosity(&self, cell_index: usize, density: f64) -> f64 {
+    fn eddy_viscosity(&self, cell_index: usize, density: f64, strain_rate: f64) -> f64 {
         let k = self.k.values[cell_index];
         let eps = self.epsilon.values[cell_index];
-        let c_mu = self.c_mu_variable(cell_index);
+        let c_mu = self.c_mu_variable(cell_index, strain_rate);
         if eps > 1e-20 {
             density * c_mu * k * k / eps
         } else {
@@ -583,33 +718,95 @@ impl TurbulenceModel for RealizableKEpsilon {
 
     fn effective_viscosity(&self, cell_index: usize, laminar_viscosity: f64) -> f64 {
         let density = 1.225;
-        let mu_t = self.eddy_viscosity(cell_index, density);
+        // Use a nominal strain rate estimate
+        let strain_rate = (self.k.values[cell_index]
+            / (self.wall_distance[cell_index].powi(2) + 1e-20))
+        .sqrt();
+        let mu_t = self.eddy_viscosity(cell_index, density, strain_rate);
         laminar_viscosity + mu_t
     }
 
     fn assemble_equations(
         &self,
         mesh: &Mesh,
-        _velocity: &VectorField,
-        _fluid: &Fluid,
+        velocity: &VectorField,
+        fluid: &Fluid,
     ) -> Vec<LinearSystem> {
         let n = mesh.num_cells();
+        let rho = fluid.density;
+        let mu = fluid.dynamic_viscosity;
 
-        let mut k_system = LinearSystem::new(n);
-        for i in 0..n {
-            k_system.matrix.add_entry(i, i, 1.0);
-            k_system.rhs[i] = self.k.values[i];
+        let strain_rate = compute_strain_rate_field(velocity, mesh);
+        let mu_t: Vec<f64> = (0..n).map(|i| self.eddy_viscosity(i, rho, strain_rate[i])).collect();
+        let mass_flux = compute_density_mass_flux(mesh, velocity, rho);
+        let bnd_map = build_boundary_index_map(mesh);
+
+        let mut k_sys = LinearSystem::new(n);
+        let mut eps_sys = LinearSystem::new(n);
+
+        for face in &mesh.faces {
+            let f = mass_flux[face.index];
+
+            if face.is_internal() {
+                let owner = face.owner;
+                let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                let gamma_k_f = harmonic_mean(
+                    mu + mu_t[owner] / self.sigma_k,
+                    mu + mu_t[neighbor] / self.sigma_k,
+                );
+                let gamma_eps_f = harmonic_mean(
+                    mu + mu_t[owner] / self.sigma_epsilon,
+                    mu + mu_t[neighbor] / self.sigma_epsilon,
+                );
+
+                let d_k = compute_diffusion_coeff(mesh, owner, neighbor, gamma_k_f);
+                let d_eps = compute_diffusion_coeff(mesh, owner, neighbor, gamma_eps_f);
+
+                add_convection_diffusion_face(&mut k_sys, owner, neighbor, f, d_k);
+                add_convection_diffusion_face(&mut eps_sys, owner, neighbor, f, d_eps);
+            } else {
+                let owner = face.owner;
+                let bidx = bnd_map[face.index];
+                add_boundary_convection(&mut k_sys, owner, f, self.k.boundary_values[bidx]);
+                add_boundary_convection(&mut eps_sys, owner, f, self.epsilon.boundary_values[bidx]);
+            }
         }
-        k_system.finalize();
 
-        let mut eps_system = LinearSystem::new(n);
         for i in 0..n {
-            eps_system.matrix.add_entry(i, i, 1.0);
-            eps_system.rhs[i] = self.epsilon.values[i];
-        }
-        eps_system.finalize();
+            let vol = mesh.cells[i].volume;
+            let k = self.k.values[i].max(1e-10);
+            let eps = self.epsilon.values[i].max(1e-10);
+            let s = strain_rate[i];
 
-        vec![k_system, eps_system]
+            // Production P_k = mu_t * S^2 (limited)
+            let pk = mu_t[i] * s * s;
+            let pk_limited = pk.min(10.0 * rho * eps);
+
+            // k equation source: same as standard k-epsilon
+            let sp_k = -rho * eps / k;
+            k_sys.matrix.add_entry(i, i, -sp_k * vol);
+            k_sys.rhs[i] += pk_limited * vol;
+
+            // Realizable epsilon equation source:
+            // Production: C_1 * rho * S * eps (based on mean strain rate, not P_k)
+            // Destruction: C_2 * rho * eps^2 / (k + sqrt(nu * eps))
+            let c_1 = 1.44_f64.max(0.43 * s * k / eps);
+            let denominator = k + (fluid.kinematic_viscosity() * eps).sqrt();
+            let sp_eps = if denominator > 1e-20 {
+                -self.c_2 * rho * eps / denominator
+            } else {
+                -self.c_2 * rho * eps / k
+            };
+            let su_eps = c_1 * rho * s * eps;
+            eps_sys.matrix.add_entry(i, i, -sp_eps * vol);
+            eps_sys.rhs[i] += su_eps * vol;
+        }
+
+        k_sys.finalize();
+        eps_sys.finalize();
+
+        vec![k_sys, eps_sys]
     }
 
     fn update_fields(&mut self, solutions: &[Vec<f64>]) {

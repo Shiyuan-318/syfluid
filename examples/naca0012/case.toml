@@ -1,0 +1,39 @@
+[case]
+name = "naca0012"
+dimension = 2
+mesh_file = "naca0012.msh"
+
+[solver]
+type = "pressure-based"
+scheme = "SIMPLE"
+space_discretization = "second_order_upwind"
+time_discretization = "steady"
+max_iterations = 2000
+convergence_criteria = 1e-6
+
+[material]
+type = "air"
+temperature = 300.0
+pressure = 101325.0
+
+[turbulence]
+model = "k-omega-SST"
+intensity = 0.05
+viscosity_ratio = 10.0
+
+[[boundary]]
+name = "farfield"
+type = "velocity-inlet"
+velocity = [102.0, 0.0, 0.0]
+turbulence_intensity = 0.05
+turbulence_length_scale = 0.01
+
+[[boundary]]
+name = "airfoil"
+type = "wall"
+motion = "stationary"
+
+[output]
+format = "vtk"
+interval = 200
+monitor_points = [[0.5, 0.0, 0.0]]

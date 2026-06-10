@@ -14,6 +14,7 @@
 //! Shiyuan
 
 use crate::discretization::SparseMatrix;
+use rayon::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Configuration & result types
@@ -312,6 +313,253 @@ fn apply_preconditioner(config: &PreconditionerType, matrix: &SparseMatrix, r: &
             prec.solve(r)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel SpMV
+// ---------------------------------------------------------------------------
+
+/// Parallel sparse matrix–vector product: **y = A · x**.
+///
+/// This is the parallel version of [`SparseMatrix::spmv`]. It distributes
+/// row computations across Rayon threads using `par_iter` on row ranges.
+/// Each thread computes its assigned rows independently, making this
+/// embarrassingly parallel since rows do not share write targets.
+///
+/// # Arguments
+///
+/// * `matrix` — The sparse matrix `A` in finalized CSR format.
+/// * `x`      — The dense vector to multiply.
+///
+/// # Returns
+///
+/// `Some(y)` where `y = A * x`, or `None` if the matrix has not been finalized.
+///
+/// # Panics
+///
+/// Panics if `x.len() != matrix.n`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_spmv(matrix: &SparseMatrix, x: &[f64]) -> Option<Vec<f64>> {
+    assert!(x.len() == matrix.n, "vector length mismatch in parallel SpMV");
+
+    if !matrix.is_finalized() {
+        return None;
+    }
+
+    let n = matrix.n;
+    let row_ptr = &matrix.row_ptr;
+    let col_idx = &matrix.col_idx;
+    let values = &matrix.values;
+
+    let y: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let mut sum = 0.0f64;
+            let start = row_ptr[i];
+            let end = row_ptr[i + 1];
+            for idx in start..end {
+                sum += values[idx] * x[col_idx[idx]];
+            }
+            sum
+        })
+        .collect();
+
+    Some(y)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel ILU0 forward/backward substitution (level-scheduled)
+// ---------------------------------------------------------------------------
+
+/// Parallel ILU0 preconditioner with level-scheduled forward/backward substitution.
+///
+/// The factorisation phase is identical to [`ILU0Preconditioner`] (sequential),
+/// but the solve phase uses level scheduling to parallelize the triangular
+/// solves. Rows are grouped into levels where all rows within a level can
+/// be computed independently (they have no dependencies on each other).
+///
+/// # Level Scheduling
+///
+/// For forward substitution `L y = b`:
+/// - Level 0: rows with no dependencies on previous rows
+/// - Level k: rows that depend only on rows from levels 0..k
+///
+/// Within each level, all rows can be computed in parallel. The number
+/// of levels determines the available parallelism; for 1D problems there
+/// may be many levels with few rows each, while for 2D/3D problems the
+/// level structure provides more parallelism.
+///
+/// # Author
+///
+/// Shiyuan
+#[derive(Debug, Clone)]
+pub struct ParallelILU0Preconditioner {
+    /// The base ILU0 factorisation.
+    prec: ILU0Preconditioner,
+    /// Forward substitution levels: each level contains row indices that can be solved in parallel.
+    forward_levels: Vec<Vec<usize>>,
+    /// Backward substitution levels: each level contains row indices that can be solved in parallel.
+    backward_levels: Vec<Vec<usize>>,
+}
+
+impl ParallelILU0Preconditioner {
+    /// Build the parallel ILU(0) factorisation of `matrix`.
+    ///
+    /// This performs the standard ILU0 factorisation and then computes
+    /// the level schedules for parallel triangular solves.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrix has not been finalised or is empty.
+    pub fn new(matrix: &SparseMatrix) -> Self {
+        let prec = ILU0Preconditioner::new(matrix);
+        let n = matrix.n;
+
+        // Compute forward levels for L y = b
+        let forward_levels = compute_forward_levels(&prec.l_row_ptr, &prec.l_col_idx, n);
+
+        // Compute backward levels for U x = y
+        let backward_levels = compute_backward_levels(&prec.u_row_ptr, &prec.u_col_idx, n);
+
+        Self {
+            prec,
+            forward_levels,
+            backward_levels,
+        }
+    }
+
+    /// Solve `L U x = b` using level-scheduled parallel forward/backward substitution.
+    ///
+    /// Within each level, rows are solved in parallel using Rayon.
+    /// Between levels, a synchronization barrier ensures all dependencies
+    /// are satisfied before proceeding.
+    pub fn solve(&self, b: &[f64]) -> Vec<f64> {
+        let n = b.len();
+
+        // Forward substitution: L y = b  (L has unit diagonal)
+        let mut y = vec![0.0f64; n];
+        for level in &self.forward_levels {
+            let results: Vec<(usize, f64)> = level
+                .par_iter()
+                .map(|&i| {
+                    let mut sum = b[i];
+                    let start = self.prec.l_row_ptr[i];
+                    let end = self.prec.l_row_ptr[i + 1];
+                    for jj in start..end {
+                        let col = self.prec.l_col_idx[jj];
+                        // Only use values from previous levels (col < i for lower triangular)
+                        // Since we process levels in order, y[col] for col < i is already computed
+                        // We read y directly — this is safe because within a level,
+                        // no row depends on another row in the same level.
+                        sum -= self.prec.l_values[jj] * y[col];
+                    }
+                    (i, sum)
+                })
+                .collect();
+            for (i, val) in results {
+                y[i] = val;
+            }
+        }
+
+        // Back substitution: U x = y
+        let mut x = vec![0.0f64; n];
+        for level in &self.backward_levels {
+            let results: Vec<(usize, f64)> = level
+                .par_iter()
+                .map(|&i| {
+                    let mut sum = y[i];
+                    let start = self.prec.u_row_ptr[i];
+                    let end = self.prec.u_row_ptr[i + 1];
+                    let mut diag = 1.0f64;
+                    for jj in start..end {
+                        let col = self.prec.u_col_idx[jj];
+                        if col != i {
+                            sum -= self.prec.u_values[jj] * x[col];
+                        } else {
+                            diag = self.prec.u_values[jj];
+                        }
+                    }
+                    (i, if diag.abs() < 1e-30 { sum } else { sum / diag })
+                })
+                .collect();
+            for (i, val) in results {
+                x[i] = val;
+            }
+        }
+
+        x
+    }
+}
+
+/// Compute level schedule for forward substitution on a lower triangular matrix.
+///
+/// Returns a vector of levels, where each level contains row indices that
+/// can be computed in parallel. A row is assigned to level k if all its
+/// dependencies (columns with non-zero entries in L) are in levels < k.
+fn compute_forward_levels(
+    row_ptr: &[usize],
+    col_idx: &[usize],
+    n: usize,
+) -> Vec<Vec<usize>> {
+    let mut levels = vec![0usize; n];
+    let mut max_level = 0;
+
+    for i in 0..n {
+        let start = row_ptr[i];
+        let end = row_ptr[i + 1];
+        let mut dep_level = 0;
+        for jj in start..end {
+            let col = col_idx[jj];
+            if col < i {
+                dep_level = dep_level.max(levels[col] + 1);
+            }
+        }
+        levels[i] = dep_level;
+        max_level = max_level.max(dep_level);
+    }
+
+    let mut result = vec![Vec::new(); max_level + 1];
+    for i in 0..n {
+        result[levels[i]].push(i);
+    }
+    result
+}
+
+/// Compute level schedule for backward substitution on an upper triangular matrix.
+///
+/// Returns a vector of levels, where each level contains row indices that
+/// can be computed in parallel. A row is assigned to level k if all its
+/// dependencies (columns > row with non-zero entries in U) are in levels < k.
+fn compute_backward_levels(
+    row_ptr: &[usize],
+    col_idx: &[usize],
+    n: usize,
+) -> Vec<Vec<usize>> {
+    let mut levels = vec![0usize; n];
+    let mut max_level = 0;
+
+    for i in (0..n).rev() {
+        let start = row_ptr[i];
+        let end = row_ptr[i + 1];
+        let mut dep_level = 0;
+        for jj in start..end {
+            let col = col_idx[jj];
+            if col > i {
+                dep_level = dep_level.max(levels[col] + 1);
+            }
+        }
+        levels[i] = dep_level;
+        max_level = max_level.max(dep_level);
+    }
+
+    let mut result = vec![Vec::new(); max_level + 1];
+    for i in 0..n {
+        result[levels[i]].push(i);
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1355,91 @@ mod tests {
                 i,
                 result.residual_history[i],
                 result.residual_history[i - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_par_spmv_identity() {
+        let n = 4;
+        let mut a = SparseMatrix::new(n);
+        for i in 0..n {
+            a.add_entry(i, i, 1.0);
+        }
+        a.finalize();
+
+        let x = vec![1.0, 2.0, 3.0, 4.0];
+        let y = par_spmv(&a, &x).expect("parallel SpMV should work on finalized matrix");
+        for i in 0..n {
+            assert!(
+                (y[i] - x[i]).abs() < 1e-14,
+                "identity parallel SpMV mismatch at row {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_par_spmv_matches_sequential() {
+        let a = build_spd_3x3();
+        let x = vec![1.0, 2.0, 3.0];
+
+        let seq_y = a.spmv(&x).expect("sequential SpMV should work");
+        let par_y = par_spmv(&a, &x).expect("parallel SpMV should work");
+
+        for i in 0..3 {
+            assert!(
+                (seq_y[i] - par_y[i]).abs() < 1e-14,
+                "SpMV mismatch at row {i}: sequential = {}, parallel = {}",
+                seq_y[i],
+                par_y[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_par_spmv_not_finalized() {
+        let a = SparseMatrix::new(2);
+        let x = vec![1.0, 1.0];
+        assert!(par_spmv(&a, &x).is_none());
+    }
+
+    #[test]
+    fn test_parallel_ilu0_solve() {
+        let a = build_spd_3x3();
+        let prec = ParallelILU0Preconditioner::new(&a);
+
+        // Test that M⁻¹ * (A * e) ≈ e where e = [1,1,1]
+        let e = vec![1.0, 1.0, 1.0];
+        let ae = a.spmv(&e).expect("spmv should work");
+        let x = prec.solve(&ae);
+
+        for i in 0..3 {
+            assert!(
+                (x[i] - e[i]).abs() < 1e-8,
+                "Parallel ILU0 solve component {} mismatch: got {}, expected {}",
+                i,
+                x[i],
+                e[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_parallel_ilu0_matches_sequential() {
+        let a = build_spd_3x3();
+        let seq_prec = ILU0Preconditioner::new(&a);
+        let par_prec = ParallelILU0Preconditioner::new(&a);
+
+        let b = vec![1.0, 2.0, 3.0];
+        let seq_x = seq_prec.solve(&b);
+        let par_x = par_prec.solve(&b);
+
+        for i in 0..3 {
+            assert!(
+                (seq_x[i] - par_x[i]).abs() < 1e-12,
+                "ILU0 solve mismatch at row {i}: sequential = {}, parallel = {}",
+                seq_x[i],
+                par_x[i]
             );
         }
     }

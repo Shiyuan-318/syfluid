@@ -1,4 +1,4 @@
-# SyFluid v0.1.0
+# SyFluid v0.2.0
 
 **Industrial-grade Computational Fluid Dynamics (CFD) Software**
 
@@ -10,15 +10,40 @@ Author: Shiyuan
 
 SyFluid is a from-scratch CFD solver built entirely in **Rust**, using the **Finite Volume Method (FVM)** for spatial discretization. It supports 2D/3D steady and transient simulations with a complete pre-processing, solving, and post-processing pipeline.
 
-> **Note**: This is a Phase 1 (MVP) release. The core infrastructure is in place with a working SIMPLE solver for incompressible laminar flow. Advanced features (turbulence, compressible flow, multiphase) have defined interfaces and are planned for future phases.
+> **Note**: This is a Phase 2 release. In addition to the core SIMPLE solver, this version adds density-based compressible flow, turbulence models, energy equation, VOF multiphase, adaptive time stepping, and Rayon parallelization.
 
 ## Features
 
-### Core Solver
+### Core Solvers
 - **Pressure-based solver**: SIMPLE algorithm for incompressible/weakly compressible flow
+- **Density-based solver**: Compressible Euler equations with Roe, AUSM, and Van Leer flux schemes
 - **Spatial discretization**: Second-order upwind, Green-Gauss gradient, Rhie-Chow interpolation
 - **Linear solvers**: Conjugate Gradient (CG), BiCGSTAB, GMRES(m) with ILU0 preconditioning
-- **Time discretization**: Steady-state (Phase 1), transient planned for Phase 2
+- **Time discretization**: Steady-state and transient with adaptive time stepping
+
+### Turbulence Models
+- **Spalart-Allmaras** (1-equation)
+- **k-epsilon** Standard / RNG / Realizable (2-equation)
+- **k-omega SST** (2-equation)
+- **LES**: Smagorinsky-Lilly, WALE
+
+### Compressible Flow (Density-Based Solver)
+- **Flux schemes**: Roe approximate Riemann solver, AUSM, Van Leer flux vector splitting
+- **Reconstruction**: First-order and MUSCL second-order
+- **Time integration**: Explicit Euler, 4-stage Runge-Kutta
+- **Boundary conditions**: Far-field, supersonic inlet/outlet, reflective wall
+
+### Energy Equation and Heat Transfer
+- Enthalpy-based energy equation
+- Conjugate heat transfer interface
+- Temperature-dependent material properties
+- Boussinesq approximation for buoyancy-driven flows
+
+### Multiphase (VOF)
+- Volume of Fluid (VOF) method for interface capturing
+- Piecewise Linear Interface Calculation (PLIC) reconstruction
+- Surface tension modeling
+- Phase property interpolation
 
 ### Mesh System
 - Unstructured mesh support (tetrahedral, hexahedral, polyhedral)
@@ -38,11 +63,11 @@ SyFluid is a from-scratch CFD solver built entirely in **Rust**, using the **Fin
 - Sutherland's law for temperature-dependent viscosity
 - Boussinesq approximation for buoyancy
 
-### Turbulence Models (Interface Defined)
-- Spalart-Allmaras (1-equation)
-- k-epsilon Standard / RNG / Realizable (2-equation)
-- k-omega SST (2-equation)
-- LES: Smagorinsky-Lilly, WALE
+### Adaptive Time Stepping
+- CFL-based adaptive time step computation
+- Configurable CFL target, growth/shrink factors
+- dt_min / dt_max clamping
+- Per-cell CFL field computation
 
 ### I/O & Post-processing
 - VTK unstructured grid output (.vtu) — compatible with ParaView
@@ -55,6 +80,7 @@ SyFluid is a from-scratch CFD solver built entirely in **Rust**, using the **Fin
 - Rayon-based shared-memory parallelism
 - BFS-based mesh partitioning
 - Parallel field operations
+- Parallel cell loop execution
 
 ## Project Structure
 
@@ -68,17 +94,21 @@ syfluid/
 │   ├── mesh/                # Cell, Face, Node, Gmsh reader, quality
 │   ├── material/            # Fluid properties, ideal gas
 │   ├── discretization/      # FVM, gradient, convection, diffusion, flux
-│   ├── solver/              # SIMPLE, linear solvers (CG, BiCGSTAB, GMRES)
-│   ├── turbulence/          # SA, k-ε, k-ω SST, LES interfaces
+│   ├── solver/              # SIMPLE, density-based, energy, multiphase, linear solvers
+│   ├── turbulence/          # SA, k-ε, k-ω SST, LES implementations
 │   ├── boundary/            # BC types and application
 │   ├── io/                  # VTK, CSV, TOML config
 │   ├── parallel/            # Rayon parallel ops, partitioning
 │   └── postprocess/         # Forces, probes
 └── examples/
-    └── cavity/              # Lid-driven cavity flow
-        ├── case.toml
-        ├── cavity.msh
-        └── generate_mesh.py
+    ├── cavity/              # Lid-driven cavity flow
+    │   ├── case.toml
+    │   ├── cavity.msh
+    │   └── generate_mesh.py
+    ├── naca0012/            # NACA 0012 airfoil (compressible)
+    │   └── case.toml
+    └── backward_step/       # Backward-facing step (turbulent)
+        └── case.toml
 ```
 
 ## Quick Start
@@ -148,8 +178,37 @@ interval = 100
 monitor_points = [[0.5, 0.5, 0.0]]
 ```
 
-## Example: Lid-Driven Cavity Flow
+### Compressible Flow Configuration
 
+```toml
+[case]
+name = "naca0012"
+dimension = 2
+mesh_file = "naca0012.msh"
+
+[solver]
+type = "density-based"
+flux_scheme = "roe"
+time_discretization = "transient"
+max_iterations = 5000
+convergence_criteria = 1e-6
+
+[timestep]
+cfl = 1.0
+dt_min = 1e-8
+dt_max = 1e-3
+growth_factor = 1.2
+shrink_factor = 0.5
+
+[material]
+type = "ideal-gas"
+gamma = 1.4
+mach = 0.8
+```
+
+## Example Cases
+
+### Lid-Driven Cavity Flow
 The `examples/cavity/` directory contains a classic CFD validation case:
 
 1. **Generate the mesh** (requires Gmsh):
@@ -166,6 +225,22 @@ The `examples/cavity/` directory contains a classic CFD validation case:
 3. **Visualize results** in ParaView:
    - Open `results/cavity_0.vtu`
 
+### NACA 0012 Airfoil
+Compressible flow over a NACA 0012 airfoil at transonic Mach numbers:
+
+```bash
+cd examples/naca0012
+../../target/release/syfluid case.toml
+```
+
+### Backward-Facing Step
+Turbulent flow over a backward-facing step (validation with k-epsilon model):
+
+```bash
+cd examples/backward_step
+../../target/release/syfluid case.toml
+```
+
 ## Technical Details
 
 ### Numerical Methods
@@ -173,10 +248,12 @@ The `examples/cavity/` directory contains a classic CFD validation case:
 |-----------|--------|
 | Spatial discretization | Finite Volume Method (FVM) |
 | Pressure-velocity coupling | SIMPLE (Rhie-Chow interpolation) |
-| Convection scheme | Second-order upwind |
+| Compressible flux | Roe / AUSM / Van Leer |
+| Convection scheme | Second-order upwind / MUSCL |
 | Gradient | Green-Gauss cell-based |
 | Diffusion | Orthogonal + non-orthogonal correction |
 | Linear solver | CG/BiCGSTAB/GMRES + ILU0 |
+| Time integration | Explicit Euler / RK4 / Adaptive CFL |
 
 ### Sparse Matrix Format
 Custom CSR (Compressed Sparse Row) implementation with:
@@ -191,7 +268,7 @@ Custom CSR (Compressed Sparse Row) implementation with:
 
 ## Roadmap
 
-### Phase 1 (Current - v0.1.0)
+### Phase 1 (v0.1.0)
 - [x] Geometry and vector operations
 - [x] Gmsh mesh reader
 - [x] FVM discretization framework
@@ -201,17 +278,17 @@ Custom CSR (Compressed Sparse Row) implementation with:
 - [x] Linear solvers (CG, BiCGSTAB, GMRES + ILU0)
 - [x] Lid-driven cavity example
 
-### Phase 2 (Planned)
-- [ ] Turbulence models (k-epsilon, k-omega SST)
-- [ ] Density-based solver (compressible flow)
-- [ ] Energy equation and heat transfer
-- [ ] VOF multiphase
-- [ ] Rayon parallelization of cell loops
-- [ ] Adaptive time stepping
-- [ ] Standard validation cases (NACA0012, backward-facing step)
+### Phase 2 (v0.2.0 - Current)
+- [x] Turbulence models (k-epsilon, k-omega SST)
+- [x] Density-based solver (compressible flow)
+- [x] Energy equation and heat transfer
+- [x] VOF multiphase
+- [x] Rayon parallelization of cell loops
+- [x] Adaptive time stepping
+- [x] Standard validation cases (NACA0012, backward-facing step)
 
 ### Phase 3 (Future)
-- [ ] LES models
+- [ ] LES models (advanced)
 - [ ] Dynamic mesh / sliding mesh
 - [ ] Chemical reaction flow
 - [ ] MPI distributed parallelism
@@ -237,7 +314,7 @@ MIT
 If you use SyFluid in your research, please cite:
 
 ```
-SyFluid v0.1.0 - Industrial-grade CFD Software
+SyFluid v0.2.0 - Industrial-grade CFD Software
 Author: Shiyuan
 https://github.com/ShiyuanTech/syfluid
 ```

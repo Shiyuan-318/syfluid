@@ -30,10 +30,11 @@
 //! Author: Shiyuan
 
 use crate::mesh::Mesh;
-use crate::discretization::{LinearSystem, ScalarField, VectorField};
+use crate::discretization::{LinearSystem, ScalarField, VectorField, green_gauss_gradient_vector};
 use crate::material::Fluid;
 use super::TurbulenceModel;
 use super::velocity_magnitude;
+use super::strain_rate_magnitude;
 
 // ---------------------------------------------------------------------------
 // Smagorinsky SGS model
@@ -106,7 +107,10 @@ impl SmagorinskyModel {
     /// This method should be called by the solver at each time step after
     /// the velocity field has been updated.
     ///
-    /// μ_sgs = ρ (C_s Δ)² |S|
+    /// μ_sgs = ρ (C_s Δ)² |S̄|
+    ///
+    /// where |S̄| = √(2 S̄_ij S̄_ij) is computed from the Green-Gauss
+    /// velocity gradient tensor.
     pub fn compute_sgs_viscosity(
         &mut self,
         mesh: &Mesh,
@@ -115,9 +119,12 @@ impl SmagorinskyModel {
     ) {
         let n_cells = mesh.num_cells();
 
+        // Compute velocity gradient tensor using Green-Gauss
+        let vel_grad = green_gauss_gradient_vector(velocity, mesh);
+
         for i in 0..n_cells {
-            // Compute strain rate magnitude from velocity gradients
-            let strain_mag = self.estimate_strain_rate(i, velocity, mesh);
+            // Compute strain rate magnitude from velocity gradient tensor
+            let strain_mag = strain_rate_magnitude(&vel_grad[i]);
 
             let delta = self.filter_width[i];
             let mu_sgs = fluid.density * (self.c_s * delta).powi(2) * strain_mag;
@@ -125,25 +132,6 @@ impl SmagorinskyModel {
             self.mu_sgs.values[i] = mu_sgs;
             self.strain_rate[i] = strain_mag;
         }
-    }
-
-    /// Estimate the strain rate magnitude at a cell.
-    ///
-    /// |S| = √(2 S_ij S_ij)
-    ///
-    /// For Phase 1, uses a simplified finite difference estimate.
-    fn estimate_strain_rate(&self, cell_index: usize, velocity: &VectorField, mesh: &Mesh) -> f64 {
-        let vx = velocity.x.values[cell_index];
-        let vy = velocity.y.values[cell_index];
-        let vz = velocity.z.values[cell_index];
-        let vol = mesh.cells[cell_index].volume;
-        if vol < 1e-20 {
-            return 0.0;
-        }
-        let delta = vol.cbrt();
-        let vel_mag = (vx * vx + vy * vy + vz * vz).sqrt();
-        // Rough estimate: |S| ~ |U| / Δ
-        vel_mag / delta
     }
 }
 
@@ -303,7 +291,14 @@ impl WALEModel {
 
     /// Compute the SGS viscosity from the resolved velocity field.
     ///
-    /// μ_sgs = ρ (C_w Δ)² (S^d : S^d)^(3/2) / [(S : S)^(5/2) + (S^d : S^d)^(5/4)]
+    /// μ_sgs = ρ (C_w Δ)² (S^d : S^d)^(3/2) / [(S̄ : S̄)^(5/2) + (S^d : S^d)^(5/4)]
+    ///
+    /// where S^d_ij is the traceless symmetric part of the square of the
+    /// velocity gradient tensor:
+    ///
+    /// S^d_ij = 0.5 * (ḡ_ik ḡ_kj + ḡ_ki ḡ_jk) - (1/3) δ_ij ḡ_kl ḡ_lk
+    ///
+    /// and ḡ_ij = ∂ū_i/∂x_j is the resolved velocity gradient tensor.
     pub fn compute_sgs_viscosity(
         &mut self,
         mesh: &Mesh,
@@ -312,24 +307,76 @@ impl WALEModel {
     ) {
         let n_cells = mesh.num_cells();
 
+        // Compute velocity gradient tensor using Green-Gauss
+        let vel_grad = green_gauss_gradient_vector(velocity, mesh);
+
         for i in 0..n_cells {
             let delta = self.filter_width[i];
+            let g = vel_grad[i];
 
-            // For Phase 1, use a simplified estimate of the WALE operator.
-            let vx = velocity.x.values[i];
-            let vy = velocity.y.values[i];
-            let vz = velocity.z.values[i];
-            let vel_mag = (vx * vx + vy * vy + vz * vz).sqrt();
+            // Compute S̄_ij = 0.5 * (∂u_i/∂x_j + ∂u_j/∂x_i)
+            let s = [
+                [0.5 * (g[0][0] + g[0][0]), 0.5 * (g[0][1] + g[1][0]), 0.5 * (g[0][2] + g[2][0])],
+                [0.5 * (g[1][0] + g[0][1]), 0.5 * (g[1][1] + g[1][1]), 0.5 * (g[1][2] + g[2][1])],
+                [0.5 * (g[2][0] + g[0][2]), 0.5 * (g[2][1] + g[1][2]), 0.5 * (g[2][2] + g[2][2])],
+            ];
 
-            let vol = mesh.cells[i].volume;
-            let char_length = if vol > 1e-20 { vol.cbrt() } else { delta };
+            // S̄ : S̄ = S̄_ij S̄_ij
+            let s_sq = s[0][0]*s[0][0] + s[0][1]*s[0][1] + s[0][2]*s[0][2]
+                     + s[1][0]*s[1][0] + s[1][1]*s[1][1] + s[1][2]*s[1][2]
+                     + s[2][0]*s[2][0] + s[2][1]*s[2][1] + s[2][2]*s[2][2];
 
-            // Rough estimate of |S| and |S^d|
-            let strain_mag = vel_mag / char_length;
-            let sd_mag = strain_mag * 0.5; // Placeholder ratio
+            // Compute g^2 = g_ik g_kj (matrix product)
+            let g2 = [
+                [g[0][0]*g[0][0] + g[0][1]*g[1][0] + g[0][2]*g[2][0],
+                 g[0][0]*g[0][1] + g[0][1]*g[1][1] + g[0][2]*g[2][1],
+                 g[0][0]*g[0][2] + g[0][1]*g[1][2] + g[0][2]*g[2][2]],
+                [g[1][0]*g[0][0] + g[1][1]*g[1][0] + g[1][2]*g[2][0],
+                 g[1][0]*g[0][1] + g[1][1]*g[1][1] + g[1][2]*g[2][1],
+                 g[1][0]*g[0][2] + g[1][1]*g[1][2] + g[1][2]*g[2][2]],
+                [g[2][0]*g[0][0] + g[2][1]*g[1][0] + g[2][2]*g[2][0],
+                 g[2][0]*g[0][1] + g[2][1]*g[1][1] + g[2][2]*g[2][1],
+                 g[2][0]*g[0][2] + g[2][1]*g[1][2] + g[2][2]*g[2][2]],
+            ];
 
-            let numerator = sd_mag.powf(1.5);
-            let denominator = strain_mag.powf(2.5) + sd_mag.powf(1.25);
+            // Compute g^T g = g_ki g_kj (transpose product)
+            let gtg = [
+                [g[0][0]*g[0][0] + g[1][0]*g[1][0] + g[2][0]*g[2][0],
+                 g[0][0]*g[0][1] + g[1][0]*g[1][1] + g[2][0]*g[2][1],
+                 g[0][0]*g[0][2] + g[1][0]*g[1][2] + g[2][0]*g[2][2]],
+                [g[0][1]*g[0][0] + g[1][1]*g[1][0] + g[2][1]*g[2][0],
+                 g[0][1]*g[0][1] + g[1][1]*g[1][1] + g[2][1]*g[2][1],
+                 g[0][1]*g[0][2] + g[1][1]*g[1][2] + g[2][1]*g[2][2]],
+                [g[0][2]*g[0][0] + g[1][2]*g[1][0] + g[2][2]*g[2][0],
+                 g[0][2]*g[0][1] + g[1][2]*g[1][1] + g[2][2]*g[2][1],
+                 g[0][2]*g[0][2] + g[1][2]*g[1][2] + g[2][2]*g[2][2]],
+            ];
+
+            // S^d_ij = 0.5 * (g^2_ij + g^Tg_ij) - (1/3) δ_ij * trace(g^2)
+            // trace(g^2) = g2[0][0] + g2[1][1] + g2[2][2]
+            let trace_g2 = g2[0][0] + g2[1][1] + g2[2][2];
+            let third_trace = trace_g2 / 3.0;
+
+            let sd = [
+                [0.5 * (g2[0][0] + gtg[0][0]) - third_trace,
+                 0.5 * (g2[0][1] + gtg[0][1]),
+                 0.5 * (g2[0][2] + gtg[0][2])],
+                [0.5 * (g2[1][0] + gtg[1][0]),
+                 0.5 * (g2[1][1] + gtg[1][1]) - third_trace,
+                 0.5 * (g2[1][2] + gtg[1][2])],
+                [0.5 * (g2[2][0] + gtg[2][0]),
+                 0.5 * (g2[2][1] + gtg[2][1]),
+                 0.5 * (g2[2][2] + gtg[2][2]) - third_trace],
+            ];
+
+            // S^d : S^d = S^d_ij S^d_ij
+            let sd_sq = sd[0][0]*sd[0][0] + sd[0][1]*sd[0][1] + sd[0][2]*sd[0][2]
+                      + sd[1][0]*sd[1][0] + sd[1][1]*sd[1][1] + sd[1][2]*sd[1][2]
+                      + sd[2][0]*sd[2][0] + sd[2][1]*sd[2][1] + sd[2][2]*sd[2][2];
+
+            // WALE formula
+            let numerator = sd_sq.powf(1.5);  // (S^d : S^d)^(3/2)
+            let denominator = s_sq.powf(2.5) + sd_sq.powf(1.25);  // (S:S)^(5/2) + (S^d:S^d)^(5/4)
 
             let mu_sgs = if denominator > 1e-20 {
                 fluid.density * (self.c_w * delta).powi(2) * numerator / denominator

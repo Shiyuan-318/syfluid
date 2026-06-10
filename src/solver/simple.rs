@@ -21,6 +21,7 @@
 use crate::discretization::{LinearSystem, ScalarField, SparseMatrix, VectorField};
 use crate::material::Fluid;
 use crate::mesh::Mesh;
+use rayon::prelude::*;
 
 use super::linear_solver::{bicgstab, conjugate_gradient, PreconditionerType, SolverConfig, SolverResult};
 
@@ -725,6 +726,139 @@ fn norm(v: &[f64]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Parallel field operations
+// ---------------------------------------------------------------------------
+
+/// Compute residuals for all equations in parallel using Rayon.
+///
+/// This is the parallel version of [`SimpleSolver::compute_residuals`].
+/// It parallelizes the face loop for continuity residuals and the cell
+/// loop for momentum residuals using Rayon's `par_iter`.
+///
+/// # Arguments
+///
+/// * `velocity` — the velocity vector field at cell centers
+/// * `mesh`     — the computational mesh
+/// * `rho`      — fluid density
+///
+/// # Returns
+///
+/// A [`Residuals`] struct with parallelly-computed residuals.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn compute_residuals_parallel(
+    velocity: &VectorField,
+    mesh: &Mesh,
+    rho: f64,
+) -> Residuals {
+    let n = mesh.num_cells();
+
+    // Continuity residual: parallel sum of mass fluxes over faces
+    let continuity_res: f64 = mesh
+        .faces
+        .par_iter()
+        .map(|face| {
+            let area_vector = face.area_vector;
+            let owner = face.owner;
+
+            let u_f = velocity.x.values[owner];
+            let v_f = velocity.y.values[owner];
+            let w_f = velocity.z.values[owner];
+
+            rho * (u_f * area_vector[0] + v_f * area_vector[1] + w_f * area_vector[2])
+        })
+        .sum();
+
+    let continuity_res = continuity_res.abs() / (rho * n as f64).max(1e-30);
+
+    // Momentum residuals: parallel L2-norm of velocity components
+    let (mom_x_sq, mom_y_sq, mom_z_sq): (f64, f64, f64) = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let vx = velocity.x.values[i];
+            let vy = velocity.y.values[i];
+            let vz = velocity.z.values[i];
+            (vx * vx, vy * vy, vz * vz)
+        })
+        .reduce(
+            || (0.0, 0.0, 0.0),
+            |(ax, ay, az), (bx, by, bz)| (ax + bx, ay + by, az + bz),
+        );
+
+    let scale = (n as f64).max(1.0).sqrt();
+
+    Residuals {
+        continuity: continuity_res,
+        momentum_x: mom_x_sq.sqrt() / scale,
+        momentum_y: mom_y_sq.sqrt() / scale,
+        momentum_z: mom_z_sq.sqrt() / scale,
+    }
+}
+
+/// Parallel field addition: `result[i] = a[i] + b[i]`.
+///
+/// Uses Rayon's `par_iter` for element-wise addition.
+///
+/// # Arguments
+///
+/// * `a` — First input field slice.
+/// * `b` — Second input field slice.
+///
+/// # Returns
+///
+/// A new vector containing `a[i] + b[i]`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_field_add(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let len = a.len().min(b.len());
+    a[..len].par_iter().zip(&b[..len]).map(|(&ai, &bi)| ai + bi).collect()
+}
+
+/// Parallel field scaling: `result[i] = field[i] * factor`.
+///
+/// Uses Rayon's `par_iter` for element-wise scaling.
+///
+/// # Arguments
+///
+/// * `field` — Input field slice.
+/// * `factor` — Scaling factor.
+///
+/// # Returns
+///
+/// A new vector containing `field[i] * factor`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_field_scale(field: &[f64], factor: f64) -> Vec<f64> {
+    field.par_iter().map(|&v| v * factor).collect()
+}
+
+/// Parallel field L2-norm: `sqrt(sum(field[i]^2))`.
+///
+/// Uses Rayon's `par_iter` for parallel reduction.
+///
+/// # Arguments
+///
+/// * `field` — Input field slice.
+///
+/// # Returns
+///
+/// The L2 norm of the field.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_field_norm(field: &[f64]) -> f64 {
+    let sum_sq: f64 = field.par_iter().map(|&v| v * v).sum();
+    sum_sq.sqrt()
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -873,5 +1007,77 @@ mod tests {
         let system = solver.assemble_pressure_correction();
         assert_eq!(system.matrix.n, 2);
         assert_eq!(system.rhs.len(), 2);
+    }
+
+    #[test]
+    fn test_compute_residuals_parallel_zero_velocity() {
+        let mesh = make_test_mesh();
+        let velocity = VectorField::zeros("U", mesh.num_cells(), mesh.num_boundary_faces());
+        let rho = 1000.0;
+
+        let res = compute_residuals_parallel(&velocity, &mesh, rho);
+
+        assert!(res.continuity < 1e-10);
+        assert!(res.momentum_x < 1e-10);
+        assert!(res.momentum_y < 1e-10);
+        assert!(res.momentum_z < 1e-10);
+    }
+
+    #[test]
+    fn test_compute_residuals_parallel_matches_sequential() {
+        let config = SimpleConfig::default();
+        let mesh = make_test_mesh();
+        let fluid = Fluid::water();
+
+        let solver = SimpleSolver::new(config, mesh, fluid);
+        let seq_res = solver.compute_residuals();
+        let par_res = compute_residuals_parallel(&solver.velocity, &solver.mesh, solver.fluid.density);
+
+        assert!(
+            (seq_res.continuity - par_res.continuity).abs() < 1e-12,
+            "continuity mismatch: seq = {}, par = {}",
+            seq_res.continuity,
+            par_res.continuity
+        );
+        assert!(
+            (seq_res.momentum_x - par_res.momentum_x).abs() < 1e-12,
+            "momentum_x mismatch: seq = {}, par = {}",
+            seq_res.momentum_x,
+            par_res.momentum_x
+        );
+        assert!(
+            (seq_res.momentum_y - par_res.momentum_y).abs() < 1e-12,
+            "momentum_y mismatch: seq = {}, par = {}",
+            seq_res.momentum_y,
+            par_res.momentum_y
+        );
+        assert!(
+            (seq_res.momentum_z - par_res.momentum_z).abs() < 1e-12,
+            "momentum_z mismatch: seq = {}, par = {}",
+            seq_res.momentum_z,
+            par_res.momentum_z
+        );
+    }
+
+    #[test]
+    fn test_par_field_add() {
+        let a = vec![1.0, 2.0, 3.0];
+        let b = vec![4.0, 5.0, 6.0];
+        let result = par_field_add(&a, &b);
+        assert_eq!(result, vec![5.0, 7.0, 9.0]);
+    }
+
+    #[test]
+    fn test_par_field_scale() {
+        let field = vec![1.0, 2.0, 3.0];
+        let result = par_field_scale(&field, 2.0);
+        assert_eq!(result, vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn test_par_field_norm() {
+        let field = vec![3.0, 4.0];
+        let n = par_field_norm(&field);
+        assert!((n - 5.0).abs() < 1e-10);
     }
 }

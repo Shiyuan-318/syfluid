@@ -41,6 +41,7 @@
 
 use crate::mesh::Mesh;
 use crate::discretization::fvm::{LinearSystem, SparseMatrix};
+use rayon::prelude::*;
 
 /// Discretize the diffusion (Laplacian) term with a constant diffusivity.
 ///
@@ -75,6 +76,131 @@ pub fn diffusion_term(diffusivity: f64, mesh: &Mesh) -> LinearSystem {
                 face,
                 mesh,
             );
+        }
+    }
+
+    system.matrix.finalize();
+    system
+}
+
+/// Parallel diffusion discretization with a constant diffusivity.
+///
+/// This is the parallel version of [`diffusion_term`]. It uses Rayon
+/// to parallelize the face loop, with each thread collecting its own
+/// COO entries and RHS contributions. The thread-local entries are
+/// then merged into the final CSR matrix.
+///
+/// # Parallelization Strategy
+///
+/// The face loop is parallelized using `par_iter` with `fold` to create
+/// thread-local COO entry buffers and RHS vectors. After all threads
+/// complete, the per-thread results are merged into the global
+/// [`SparseMatrix`] and RHS vector. This avoids data races on the
+/// shared matrix structure.
+///
+/// # Arguments
+///
+/// * `diffusivity` — the constant diffusion coefficient Γ
+/// * `mesh`        — the computational mesh
+///
+/// # Returns
+///
+/// A [`LinearSystem`] of size `num_cells`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_diffusion_term(diffusivity: f64, mesh: &Mesh) -> LinearSystem {
+    let n_cells = mesh.num_cells();
+
+    // Each thread collects its own COO entries and RHS contributions
+    let thread_results: Vec<(Vec<(usize, usize, f64)>, Vec<f64>)> = mesh
+        .faces
+        .par_iter()
+        .fold(
+            || (Vec::new(), vec![0.0f64; n_cells]),
+            |(mut entries, mut local_rhs), face| {
+                if face.is_internal() {
+                    let owner = face.owner;
+                    let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                    let sf = face.area_vector;
+                    let co = mesh.cells[owner].center;
+                    let cn = mesh.cells[neighbor].center;
+
+                    let d_on: [f64; 3] = [
+                        cn[0] - co[0],
+                        cn[1] - co[1],
+                        cn[2] - co[2],
+                    ];
+                    let d_on_mag = (d_on[0] * d_on[0] + d_on[1] * d_on[1] + d_on[2] * d_on[2]).sqrt();
+
+                    if d_on_mag < 1e-30 {
+                        return (entries, local_rhs);
+                    }
+
+                    let e_on: [f64; 3] = [
+                        d_on[0] / d_on_mag,
+                        d_on[1] / d_on_mag,
+                        d_on[2] / d_on_mag,
+                    ];
+
+                    let sf_orth = sf[0] * e_on[0] + sf[1] * e_on[1] + sf[2] * e_on[2];
+                    let d_coeff = diffusivity * sf_orth / d_on_mag;
+
+                    if d_coeff > 0.0 {
+                        entries.push((owner, owner, d_coeff));
+                        entries.push((owner, neighbor, -d_coeff));
+                        entries.push((neighbor, neighbor, d_coeff));
+                        entries.push((neighbor, owner, -d_coeff));
+                    } else {
+                        let sf_mag = (sf[0] * sf[0] + sf[1] * sf[1] + sf[2] * sf[2]).sqrt();
+                        let fallback_coeff = diffusivity * sf_mag / d_on_mag;
+
+                        entries.push((owner, owner, fallback_coeff));
+                        entries.push((owner, neighbor, -fallback_coeff));
+                        entries.push((neighbor, neighbor, fallback_coeff));
+                        entries.push((neighbor, owner, -fallback_coeff));
+                    }
+                } else {
+                    // Boundary face
+                    let owner = face.owner;
+                    let sf = face.area_vector;
+                    let co = mesh.cells[owner].center;
+                    let cf = face.center;
+
+                    let d_of: [f64; 3] = [
+                        cf[0] - co[0],
+                        cf[1] - co[1],
+                        cf[2] - co[2],
+                    ];
+                    let d_of_mag = (d_of[0] * d_of[0] + d_of[1] * d_of[1] + d_of[2] * d_of[2]).sqrt();
+
+                    if d_of_mag < 1e-30 {
+                        return (entries, local_rhs);
+                    }
+
+                    let sf_mag = (sf[0] * sf[0] + sf[1] * sf[1] + sf[2] * sf[2]).sqrt();
+                    let d_coeff = diffusivity * sf_mag / d_of_mag;
+
+                    entries.push((owner, owner, d_coeff));
+                    local_rhs[owner] += d_coeff * 0.0; // placeholder; actual value set by BC application
+                }
+
+                (entries, local_rhs)
+            },
+        )
+        .collect();
+
+    // Merge thread-local results into the final system
+    let mut system = LinearSystem::new(n_cells);
+
+    for (entries, local_rhs) in thread_results {
+        for (row, col, val) in entries {
+            system.matrix.add_entry(row, col, val);
+        }
+        for i in 0..n_cells {
+            system.rhs[i] += local_rhs[i];
         }
     }
 
@@ -394,6 +520,75 @@ mod tests {
         assert!(
             (a01 - (-4.0)).abs() < 1e-12,
             "A[0,1] = {a01}, expected -4.0"
+        );
+    }
+
+    #[test]
+    fn test_par_diffusion_orthogonal_mesh() {
+        let mesh = build_two_cell_mesh();
+        let gamma = 1.0;
+        let system = par_diffusion_term(gamma, &mesh);
+
+        let a00 = system.matrix.get(0, 0).expect("A[0,0] should exist");
+        let a01 = system.matrix.get(0, 1).expect("A[0,1] should exist");
+        let a10 = system.matrix.get(1, 0).expect("A[1,0] should exist");
+        let a11 = system.matrix.get(1, 1).expect("A[1,1] should exist");
+
+        assert!(
+            (a00 - (2.0 + 4.0)).abs() < 1e-12,
+            "A[0,0] = {a00}, expected 6.0"
+        );
+        assert!(
+            (a01 - (-2.0)).abs() < 1e-12,
+            "A[0,1] = {a01}, expected -2.0"
+        );
+        assert!(
+            (a10 - (-2.0)).abs() < 1e-12,
+            "A[1,0] = {a10}, expected -2.0"
+        );
+        assert!(
+            (a11 - (2.0 + 4.0)).abs() < 1e-12,
+            "A[1,1] = {a11}, expected 6.0"
+        );
+    }
+
+    #[test]
+    fn test_par_diffusion_matches_sequential() {
+        let mesh = build_two_cell_mesh();
+        let seq_system = diffusion_term(1.0, &mesh);
+        let par_system = par_diffusion_term(1.0, &mesh);
+
+        for i in 0..2 {
+            assert!(
+                (seq_system.rhs[i] - par_system.rhs[i]).abs() < 1e-14,
+                "rhs[{i}] mismatch: seq = {}, par = {}",
+                seq_system.rhs[i],
+                par_system.rhs[i]
+            );
+            for j in 0..2 {
+                let seq_val = seq_system.matrix.get(i, j).unwrap_or(0.0);
+                let par_val = par_system.matrix.get(i, j).unwrap_or(0.0);
+                assert!(
+                    (seq_val - par_val).abs() < 1e-14,
+                    "A[{i},{j}] mismatch: seq = {}, par = {}",
+                    seq_val,
+                    par_val
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_par_diffusion_symmetry() {
+        let mesh = build_two_cell_mesh();
+        let system = par_diffusion_term(1.0, &mesh);
+
+        let a01 = system.matrix.get(0, 1).expect("A[0,1] should exist");
+        let a10 = system.matrix.get(1, 0).expect("A[1,0] should exist");
+
+        assert!(
+            (a01 - a10).abs() < 1e-14,
+            "Matrix should be symmetric: A[0,1]={a01}, A[1,0]={a10}"
         );
     }
 }

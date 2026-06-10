@@ -1,6 +1,6 @@
 [package]
 name = "syfluid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Shiyuan"]
 description = "SyFluid - Industrial-grade Computational Fluid Dynamics (CFD) software"
@@ -22,6 +22,7 @@ thiserror = "2.0"
 chrono = "0.4"
 indexmap = "2.7"
 num-traits = "0.2"
+iced = { version = "0.13", features = ["canvas", "tokio"] }
 
 [dev-dependencies]
 criterion = "0.5"

@@ -38,6 +38,7 @@
 
 pub mod boundary;
 pub mod cell;
+pub mod dynamic;
 pub mod face;
 pub mod io_gmsh;
 pub mod node;
@@ -47,6 +48,7 @@ use thiserror::Error;
 
 pub use boundary::{BoundaryPatch, BoundaryType};
 pub use cell::Cell;
+pub use dynamic::{DynamicMesh, MeshMotion};
 pub use face::Face;
 pub use node::Node;
 

@@ -38,6 +38,7 @@
 
 use crate::mesh::Mesh;
 use crate::discretization::fvm::{LinearSystem, ScalarField};
+use rayon::prelude::*;
 
 /// First-order upwind convection scheme.
 ///
@@ -252,6 +253,206 @@ fn add_gradient_correction_internal(
     system.rhs[_downwind] -= correction;
 }
 
+/// Parallel first-order upwind convection scheme.
+///
+/// This is the parallel version of [`upwind_convection`]. It uses Rayon
+/// to parallelize the face loop, with each thread collecting its own
+/// COO (Coordinate) entries and RHS contributions. The thread-local
+/// entries are then merged into the final CSR matrix.
+///
+/// # Parallelization Strategy
+///
+/// The face loop is parallelized using `par_iter` with `fold` to create
+/// thread-local COO entry buffers. After all threads complete, the
+/// per-thread entries are merged into the global [`SparseMatrix`].
+/// This avoids data races on the shared matrix structure.
+///
+/// # Arguments
+///
+/// * `field` — the scalar field being convected (used for boundary values)
+/// * `flux`  — mass flux through each face (positive = owner → neighbor)
+/// * `mesh`  — the computational mesh
+///
+/// # Returns
+///
+/// A [`LinearSystem`] of size `num_cells` representing the discretized
+/// convection operator.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_upwind_convection(field: &ScalarField, flux: &[f64], mesh: &Mesh) -> LinearSystem {
+    let n_cells = mesh.num_cells();
+    let boundary_indices = build_boundary_index_map(mesh);
+
+    // Each thread collects its own COO entries and RHS contributions
+    let thread_results: Vec<(Vec<(usize, usize, f64)>, Vec<f64>)> = mesh
+        .faces
+        .par_iter()
+        .fold(
+            || (Vec::new(), vec![0.0f64; n_cells]),
+            |(mut entries, mut local_rhs), face| {
+                let f = flux[face.index];
+
+                if face.is_internal() {
+                    let owner = face.owner;
+                    let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                    if f >= 0.0 {
+                        entries.push((owner, owner, f));
+                        entries.push((neighbor, owner, -f));
+                    } else {
+                        entries.push((neighbor, neighbor, -f));
+                        entries.push((owner, neighbor, f));
+                    }
+                } else {
+                    let owner = face.owner;
+                    let bidx = boundary_indices[face.index];
+
+                    if f >= 0.0 {
+                        entries.push((owner, owner, f));
+                    } else {
+                        entries.push((owner, owner, 0.0));
+                        local_rhs[owner] -= f * field.boundary_values[bidx];
+                    }
+                }
+
+                (entries, local_rhs)
+            },
+        )
+        .collect();
+
+    // Merge thread-local results into the final system
+    let mut system = LinearSystem::new(n_cells);
+
+    for (entries, local_rhs) in thread_results {
+        for (row, col, val) in entries {
+            system.matrix.add_entry(row, col, val);
+        }
+        for i in 0..n_cells {
+            system.rhs[i] += local_rhs[i];
+        }
+    }
+
+    system.matrix.finalize();
+    system
+}
+
+/// Parallel second-order upwind convection scheme.
+///
+/// This is the parallel version of [`second_order_upwind_convection`].
+/// It uses Rayon to parallelize the face loop with thread-local COO
+/// accumulation, then merges the results into the final linear system.
+///
+/// # Arguments
+///
+/// * `field`    — the scalar field being convected (used for boundary values)
+/// * `flux`     — mass flux through each face
+/// * `gradient` — pre-computed gradient of the field at each cell center
+/// * `mesh`     — the computational mesh
+///
+/// # Returns
+///
+/// A [`LinearSystem`] of size `num_cells`.
+///
+/// # Author
+///
+/// Shiyuan
+pub fn par_second_order_upwind_convection(
+    field: &ScalarField,
+    flux: &[f64],
+    gradient: &[[f64; 3]],
+    mesh: &Mesh,
+) -> LinearSystem {
+    let n_cells = mesh.num_cells();
+    let boundary_indices = build_boundary_index_map(mesh);
+
+    let thread_results: Vec<(Vec<(usize, usize, f64)>, Vec<f64>)> = mesh
+        .faces
+        .par_iter()
+        .fold(
+            || (Vec::new(), vec![0.0f64; n_cells]),
+            |(mut entries, mut local_rhs), face| {
+                let f = flux[face.index];
+
+                if face.is_internal() {
+                    let owner = face.owner;
+                    let neighbor = face.neighbor.expect("internal face must have neighbor");
+
+                    let rf = face.center;
+                    let ro = mesh.cells[owner].center;
+                    let rn = mesh.cells[neighbor].center;
+
+                    if f >= 0.0 {
+                        let grad_o = gradient[owner];
+                        entries.push((owner, owner, f));
+                        entries.push((neighbor, owner, -f));
+
+                        let dr: [f64; 3] = [
+                            rf[0] - ro[0],
+                            rf[1] - ro[1],
+                            rf[2] - ro[2],
+                        ];
+                        let correction = f * (grad_o[0] * dr[0] + grad_o[1] * dr[1] + grad_o[2] * dr[2]);
+                        local_rhs[owner] += correction;
+                        local_rhs[neighbor] -= correction;
+                    } else {
+                        let grad_n = gradient[neighbor];
+                        entries.push((neighbor, neighbor, -f));
+                        entries.push((owner, neighbor, f));
+
+                        let dr: [f64; 3] = [
+                            rf[0] - rn[0],
+                            rf[1] - rn[1],
+                            rf[2] - rn[2],
+                        ];
+                        let correction = (-f) * (grad_n[0] * dr[0] + grad_n[1] * dr[1] + grad_n[2] * dr[2]);
+                        local_rhs[neighbor] += correction;
+                        local_rhs[owner] -= correction;
+                    }
+                } else {
+                    let owner = face.owner;
+                    let bidx = boundary_indices[face.index];
+
+                    if f >= 0.0 {
+                        let rf = face.center;
+                        let ro = mesh.cells[owner].center;
+                        let grad_o = gradient[owner];
+
+                        entries.push((owner, owner, f));
+
+                        let dr: [f64; 3] = [
+                            rf[0] - ro[0],
+                            rf[1] - ro[1],
+                            rf[2] - ro[2],
+                        ];
+                        let correction = f * (grad_o[0] * dr[0] + grad_o[1] * dr[1] + grad_o[2] * dr[2]);
+                        local_rhs[owner] += correction;
+                    } else {
+                        local_rhs[owner] -= f * field.boundary_values[bidx];
+                    }
+                }
+
+                (entries, local_rhs)
+            },
+        )
+        .collect();
+
+    let mut system = LinearSystem::new(n_cells);
+
+    for (entries, local_rhs) in thread_results {
+        for (row, col, val) in entries {
+            system.matrix.add_entry(row, col, val);
+        }
+        for i in 0..n_cells {
+            system.rhs[i] += local_rhs[i];
+        }
+    }
+
+    system.matrix.finalize();
+    system
+}
+
 /// Build a mapping from face index to boundary value index.
 ///
 /// Boundary values in `ScalarField::boundary_values` are ordered
@@ -386,5 +587,119 @@ mod tests {
 
         assert!(system.matrix.is_finalized());
         assert_eq!(system.rhs.len(), 2);
+    }
+
+    #[test]
+    fn test_par_upwind_convection_positive_flux() {
+        let mesh = build_two_cell_mesh();
+        let field = ScalarField::constant("phi", 2, 2, 1.0);
+        let flux = vec![0.0, 1.0, 1.0];
+
+        let system = par_upwind_convection(&field, &flux, &mesh);
+
+        let a00 = system.matrix.get(0, 0).expect("A[0,0] should exist");
+        let a10 = system.matrix.get(1, 0).expect("A[1,0] should exist");
+        let a11 = system.matrix.get(1, 1).expect("A[1,1] should exist");
+
+        assert!((a00 - 1.0).abs() < 1e-14, "A[0,0] = {a00}");
+        assert!((a10 - (-1.0)).abs() < 1e-14, "A[1,0] = {a10}");
+        assert!((a11 - 1.0).abs() < 1e-14, "A[1,1] = {a11}");
+    }
+
+    #[test]
+    fn test_par_upwind_convection_matches_sequential() {
+        let mesh = build_two_cell_mesh();
+        let field = ScalarField::constant("phi", 2, 2, 1.0);
+        let flux = vec![0.0, 1.0, 1.0];
+
+        let seq_system = upwind_convection(&field, &flux, &mesh);
+        let par_system = par_upwind_convection(&field, &flux, &mesh);
+
+        // Compare RHS
+        for i in 0..2 {
+            assert!(
+                (seq_system.rhs[i] - par_system.rhs[i]).abs() < 1e-14,
+                "rhs[{i}] mismatch: seq = {}, par = {}",
+                seq_system.rhs[i],
+                par_system.rhs[i]
+            );
+        }
+
+        // Compare matrix entries
+        for i in 0..2 {
+            for j in 0..2 {
+                let seq_val = seq_system.matrix.get(i, j).unwrap_or(0.0);
+                let par_val = par_system.matrix.get(i, j).unwrap_or(0.0);
+                assert!(
+                    (seq_val - par_val).abs() < 1e-14,
+                    "A[{i},{j}] mismatch: seq = {}, par = {}",
+                    seq_val,
+                    par_val
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_par_upwind_convection_inflow_boundary() {
+        let mesh = build_two_cell_mesh();
+        let mut field = ScalarField::constant("phi", 2, 2, 0.0);
+        field.boundary_values[0] = 5.0;
+
+        let flux = vec![-1.0, 0.5, 0.5];
+
+        let system = par_upwind_convection(&field, &flux, &mesh);
+
+        assert!(
+            (system.rhs[0] - 5.0).abs() < 1e-14,
+            "rhs[0] = {}",
+            system.rhs[0]
+        );
+    }
+
+    #[test]
+    fn test_par_second_order_upwind_returns_valid_system() {
+        let mesh = build_two_cell_mesh();
+        let field = ScalarField::constant("phi", 2, 2, 1.0);
+        let flux = vec![0.0, 1.0, 1.0];
+        let gradient = vec![[0.0; 3]; 2];
+
+        let system = par_second_order_upwind_convection(&field, &flux, &gradient, &mesh);
+
+        assert!(system.matrix.is_finalized());
+        assert_eq!(system.rhs.len(), 2);
+    }
+
+    #[test]
+    fn test_par_second_order_upwind_matches_sequential() {
+        let mesh = build_two_cell_mesh();
+        let field = ScalarField::constant("phi", 2, 2, 1.0);
+        let flux = vec![0.0, 1.0, 1.0];
+        let gradient = vec![[0.0; 3]; 2];
+
+        let seq_system = second_order_upwind_convection(&field, &flux, &gradient, &mesh);
+        let par_system = par_second_order_upwind_convection(&field, &flux, &gradient, &mesh);
+
+        for i in 0..2 {
+            assert!(
+                (seq_system.rhs[i] - par_system.rhs[i]).abs() < 1e-14,
+                "rhs[{i}] mismatch: seq = {}, par = {}",
+                seq_system.rhs[i],
+                par_system.rhs[i]
+            );
+        }
+
+        for i in 0..2 {
+            for j in 0..2 {
+                let seq_val = seq_system.matrix.get(i, j).unwrap_or(0.0);
+                let par_val = par_system.matrix.get(i, j).unwrap_or(0.0);
+                assert!(
+                    (seq_val - par_val).abs() < 1e-14,
+                    "A[{i},{j}] mismatch: seq = {}, par = {}",
+                    seq_val,
+                    par_val
+                );
+            }
+        }
     }
 }
